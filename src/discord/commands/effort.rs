@@ -97,7 +97,7 @@ pub async fn autocomplete(
 
     let mut levels: Vec<String> = Vec::new();
 
-    if let Ok(models) = state.zeron.list_models(&harness).await {
+    if let Ok(models) = state.router.list_models(&harness).await {
         if let Some(target_model) = model {
             if let Some(m) = models.iter().find(|m| m.id == target_model) {
                 levels = m.reasoning_levels.clone();
@@ -109,7 +109,7 @@ pub async fn autocomplete(
     }
 
     if levels.is_empty() {
-        if let Ok(harnesses) = state.zeron.list_harnesses().await {
+        if let Ok(harnesses) = state.router.list_harnesses().await {
             if let Some(h) = harnesses.iter().find(|h| h.id == harness) {
                 levels = h.reasoning_levels.clone();
             }

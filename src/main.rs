@@ -1,9 +1,16 @@
+use axum::routing::get;
+use axum::Router;
 use serenity::all::GatewayIntents;
 use serenity::Client;
-use tracing::{error, info};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use zeron_dc_bot::config::Config;
+use zeron_dc_bot::dashboard::{dashboard_router, DashboardEvent, DashboardState};
 use zeron_dc_bot::discord::handler::Handler;
+use zeron_dc_bot::github::sync::sync_repo_to_db;
+use zeron_dc_bot::mcp_server::mcp_router;
 use zeron_dc_bot::state::AppState;
 use zeron_dc_bot::zeron::ZeronClient;
 
@@ -58,6 +65,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!(
                 "Initial connection to Zeron MCP daemon deferred: {}. Will reconnect upon first activity.",
                 e
+            );
+        }
+    }
+
+    // Start background InteractionBridge TTL reaper
+    let _reaper_handle = state.bridge.spawn_reaper(Duration::from_secs(30));
+
+    // Start optional background GitHub sync task if a default repo is configured
+    if let (Some(github), Some(repo_slug)) = (
+        state.github.clone(),
+        state
+            .github
+            .as_ref()
+            .and_then(|g| g.default_repo())
+            .map(ToOwned::to_owned),
+    ) {
+        let db = state.db.clone();
+        let events_tx = state.dashboard_events.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(300));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                match sync_repo_to_db(&github, &db, &repo_slug).await {
+                    Ok(summary) => {
+                        let _ = events_tx.send(DashboardEvent::GitHubSynced {
+                            repo: summary.repo,
+                            prs: summary.prs,
+                            issues: summary.issues,
+                            workflows: summary.workflows,
+                            synced_at: summary.synced_at,
+                        });
+                    }
+                    Err(e) => {
+                        warn!("Background GitHub sync failed for {}: {}", repo_slug, e);
+                    }
+                }
+            }
+        });
+    }
+
+    // Start combined internal Axum HTTP server (/mcp, /dashboard, /healthz)
+    let discord_http = Arc::new(serenity::http::Http::new(&config.discord_token));
+    let dashboard_state = DashboardState::new(state.clone(), Arc::new(state.bridge.clone()))
+        .with_discord_http(discord_http.clone());
+    let mcp_app = mcp_router(
+        discord_http,
+        state.bridge.clone(),
+        state.db.clone(),
+        config.mcp_auth_token.clone(),
+    );
+    let internal_app = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(mcp_app)
+        .merge(dashboard_router(dashboard_state));
+
+    match tokio::net::TcpListener::bind(&config.internal_http_bind).await {
+        Ok(listener) => {
+            info!(
+                "Internal HTTP server (/mcp, /dashboard, /healthz) listening on {}",
+                config.internal_http_bind
+            );
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, internal_app).await {
+                    error!("Internal HTTP server error: {}", e);
+                }
+            });
+        }
+        Err(e) => {
+            error!(
+                "Failed to bind internal HTTP server on {}: {}",
+                config.internal_http_bind, e
             );
         }
     }

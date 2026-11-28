@@ -258,4 +258,58 @@ impl DbStore {
         })
         .await
     }
+
+    /// Persist or update an approval/modal audit row in `tool_approvals`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_tool_approval_resolution(
+        &self,
+        request_id: &str,
+        channel_id: u64,
+        user_id: Option<u64>,
+        kind: &str,
+        tool_name: &str,
+        payload_json: &str,
+        status: &str,
+        response_json: Option<&str>,
+        created_at: i64,
+        resolved_at: Option<i64>,
+    ) -> BotResult<()> {
+        let request_id = request_id.to_string();
+        let kind = kind.to_string();
+        let tool_name = tool_name.to_string();
+        let payload_json = payload_json.to_string();
+        let status = status.to_string();
+        let response_json = response_json.map(ToOwned::to_owned);
+
+        self.with_conn(move |conn| {
+            conn.execute(
+                "
+                INSERT INTO tool_approvals (
+                    request_id, channel_id, user_id, kind, tool_name,
+                    payload_json, status, response_json, created_at, resolved_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(request_id) DO UPDATE SET
+                    user_id = COALESCE(excluded.user_id, tool_approvals.user_id),
+                    status = excluded.status,
+                    response_json = excluded.response_json,
+                    resolved_at = excluded.resolved_at
+                ",
+                params![
+                    request_id,
+                    channel_id as i64,
+                    user_id.map(|u| u as i64),
+                    kind,
+                    tool_name,
+                    payload_json,
+                    status,
+                    response_json,
+                    created_at,
+                    resolved_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }

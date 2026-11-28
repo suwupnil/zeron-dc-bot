@@ -1,13 +1,20 @@
+use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
+use crate::dashboard::DashboardEvent;
 use crate::discord::commands::{
-    close, effort, help, interrupt, magpie, mcp, model, resume, skills, spawn, status, terminal,
+    close, effort, help, interrupt, magpie, mcp, memory, model, open, resume, skills, spawn,
+    status, terminal,
 };
+use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
 use crate::discord::topic;
 use crate::state::{AppState, SessionOrigin};
 use serenity::all::{
-    ActivityData, Channel, ChannelType, Context, CreateMessage, EventHandler, GuildChannel,
-    GuildId, Interaction, Message, Ready,
+    ActionRowComponent, ActivityData, Channel, ChannelType, ComponentInteraction, Context,
+    CreateActionRow, CreateInputText, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CreateMessage, CreateModal, EventHandler, GuildChannel, GuildId, InputTextStyle, Interaction,
+    Message, ModalInteraction, Ready,
 };
+use std::collections::HashMap;
 use tracing::{debug, error, info, warn};
 
 fn extract_text_only(raw_content: &str) -> String {
@@ -117,6 +124,8 @@ impl EventHandler for Handler {
             mcp::register(),
             magpie::register(),
             terminal::register(),
+            open::register(),
+            memory::register(),
             status::register(),
             interrupt::register(),
             help::register(),
@@ -268,10 +277,17 @@ impl EventHandler for Handler {
                 );
                 let start_time = std::time::Instant::now();
 
-                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch if no zeron session is linked
+                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open, /memory if no zeron session is linked
                 let requires_session = !matches!(
                     cmd_name,
-                    "spawn" | "resume" | "help" | "magpie" | "terminal" | "launch"
+                    "spawn"
+                        | "resume"
+                        | "help"
+                        | "magpie"
+                        | "terminal"
+                        | "launch"
+                        | "open"
+                        | "memory"
                 );
                 if requires_session {
                     let channel_id = command.channel_id.get();
@@ -306,6 +322,8 @@ impl EventHandler for Handler {
                     "mcp" => mcp::run(&ctx, &command, &self.state).await,
                     "magpie" => magpie::run(&ctx, &command, &self.state).await,
                     "terminal" | "launch" => terminal::run(&ctx, &command, &self.state).await,
+                    "open" => open::run(&ctx, &command, &self.state).await,
+                    "memory" => memory::run(&ctx, &command, &self.state).await,
                     "status" => status::run(&ctx, &command, &self.state).await,
                     "interrupt" => interrupt::run(&ctx, &command, &self.state).await,
                     "help" => help::run(&ctx, &command).await,
@@ -371,6 +389,14 @@ impl EventHandler for Handler {
                 if let Err(e) = res {
                     warn!("Autocomplete error for /{}: {}", cmd_name, e);
                 }
+            }
+
+            Interaction::Component(component) => {
+                self.handle_component_interaction(&ctx, &component).await;
+            }
+
+            Interaction::Modal(modal) => {
+                self.handle_modal_interaction(&ctx, &modal).await;
             }
 
             _ => {}
@@ -626,94 +652,78 @@ impl EventHandler for Handler {
             assembled_prompt
         };
 
-        // Send to Zeron MCP
+        // Send through BackendRouter and forward streaming events to Dashboard
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let dash_tx = self.state.dashboard_events.clone();
+        let forward_handle = tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                let _ = dash_tx.send(DashboardEvent::AgentEvent { channel_id, event });
+            }
+        });
+
         let send_res = self
             .state
-            .zeron
-            .send_message(&session.chat_id, &formatted_user_msg, true)
+            .router
+            .send_turn(&session, &formatted_user_msg, event_tx)
             .await;
 
+        let _ = forward_handle.await;
         drop(typing);
 
         match send_res {
-            Ok(resp) => {
+            Ok(output) => {
                 let is_spawn_origin = session.origin == SessionOrigin::Spawn;
+                let mut reply_text = output.reply;
+                let mut reasoning_opt = output
+                    .reasoning
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty());
 
-                // Read latest chat transcript messages including reasoning when origin is Spawn
-                let (reply_text, reasoning_opt) = match self
-                    .state
-                    .zeron
-                    .read_chat(&session.chat_id, 5, is_spawn_origin)
-                    .await
+                // For Zeron MCP backend, fetch latest assistant reasoning/text if reasoning wasn't inline
+                if is_spawn_origin
+                    && reasoning_opt.is_none()
+                    && !session.harness.eq_ignore_ascii_case("rig")
                 {
-                    Ok(transcript) => {
+                    if let Ok(records) = self.state.router.read_history(&session, 5).await {
                         let mut assistant_texts = Vec::new();
-                        let mut latest_reasoning = None;
-
-                        // Walk backwards from newest message to collect only the assistant's
-                        // response to the current turn (stopping when reaching the user message)
-                        for m in transcript.messages.iter().rev() {
-                            if let Some(role) = m.get("role").and_then(|r| r.as_str()) {
-                                if role == "assistant" {
-                                    if latest_reasoning.is_none() {
-                                        if let Some(r) = m.get("reasoning").and_then(|r| r.as_str())
-                                        {
-                                            let trimmed_r = r.trim();
-                                            if !trimmed_r.is_empty() {
-                                                latest_reasoning = Some(trimmed_r.to_string());
-                                            }
+                        for m in records.iter().rev() {
+                            if m.role == "assistant" {
+                                if reasoning_opt.is_none() {
+                                    if let Some(ref r) = m.reasoning {
+                                        let trimmed_r = r.trim();
+                                        if !trimmed_r.is_empty() {
+                                            reasoning_opt = Some(trimmed_r.to_string());
                                         }
                                     }
-
-                                    if let Some(text) = m.get("text").and_then(|t| t.as_str()) {
-                                        assistant_texts.push(text.to_string());
-                                    } else if let Some(c) =
-                                        m.get("content").and_then(|c| c.as_str())
-                                    {
-                                        assistant_texts.push(c.to_string());
-                                    }
-                                } else if role == "user" {
-                                    break;
                                 }
+                                if !m.content.trim().is_empty() {
+                                    assistant_texts.push(m.content.clone());
+                                }
+                            } else if m.role == "user" {
+                                break;
                             }
                         }
-
-                        assistant_texts.reverse();
-
-                        let txt = if !assistant_texts.is_empty() {
-                            assistant_texts.join("\n\n")
-                        } else if let Some(r) = resp.reply {
-                            r
-                        } else {
-                            "*(Action executed by Zeron)*".to_string()
-                        };
-
-                        (txt, latest_reasoning)
+                        if reply_text.trim().is_empty() && !assistant_texts.is_empty() {
+                            assistant_texts.reverse();
+                            reply_text = assistant_texts.join("\n\n");
+                        }
                     }
-                    Err(_) => (
-                        resp.reply
-                            .unwrap_or_else(|| "*(Turn finished in Zeron)*".to_string()),
-                        None,
-                    ),
-                };
+                }
 
                 // Requirement 5: show thought process in Discord only in chats spawned by /spawn
                 // All thought lines prefixed with -# so that it appears small in Discord
                 let mut full_output = String::new();
                 if is_spawn_origin {
                     if let Some(reasoning) = reasoning_opt {
-                        let trimmed = reasoning.trim();
-                        if !trimmed.is_empty() {
-                            for line in trimmed.lines() {
-                                let l = line.trim();
-                                if l.is_empty() {
-                                    full_output.push_str("-# \n");
-                                } else {
-                                    full_output.push_str(&format!("-# {}\n", l));
-                                }
+                        for line in reasoning.lines() {
+                            let l = line.trim();
+                            if l.is_empty() {
+                                full_output.push_str("-# \n");
+                            } else {
+                                full_output.push_str(&format!("-# {}\n", l));
                             }
-                            full_output.push('\n');
                         }
+                        full_output.push('\n');
                     }
                 }
                 full_output.push_str(&reply_text);
@@ -747,12 +757,231 @@ impl EventHandler for Handler {
                 }
             }
             Err(e) => {
-                error!("Zeron send_message error: {}", e);
+                error!("Agent send_turn error: {}", e);
                 let err_msg = format!(
-                    "⚠️ **Zeron Error:** {}\nPlease verify that Zeron Engine is running locally.",
+                    "⚠️ **Agent Error:** {}\nPlease verify your configured backend (Zeron or Magpie) is running.",
                     e
                 );
                 let _ = msg.reply(&ctx.http, err_msg).await;
+            }
+        }
+    }
+}
+
+impl Handler {
+    async fn handle_component_interaction(&self, ctx: &Context, component: &ComponentInteraction) {
+        let custom_id = component.data.custom_id.as_str();
+        let actor_id = component.user.id.get();
+        let is_guild_moderator = component
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.manage_guild() || p.administrator());
+
+        if let Some(id) = custom_id
+            .strip_prefix("v2:approve:")
+            .or_else(|| custom_id.strip_prefix("v2:deny:"))
+        {
+            let approved = custom_id.starts_with("v2:approve:");
+            match self
+                .state
+                .bridge
+                .resolve_approval(id, actor_id, is_guild_moderator, approved, None)
+                .await
+            {
+                Ok(req) => {
+                    let decision = if approved {
+                        ApprovalDecision::Approved {
+                            resolved_by: actor_id,
+                        }
+                    } else {
+                        ApprovalDecision::Denied {
+                            resolved_by: actor_id,
+                            reason: None,
+                        }
+                    };
+                    let updated = components_v2::build_approval_card(&req, Some(&decision));
+                    if let Err(e) = components_v2::update_v2_interaction(
+                        &ctx.http,
+                        component.id,
+                        &component.token,
+                        &updated,
+                    )
+                    .await
+                    {
+                        warn!("Failed to update approval card {}: {}", req.id, e);
+                    }
+
+                    let payload_json = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
+                    let response_json =
+                        serde_json::to_string(&decision).unwrap_or_else(|_| "{}".into());
+                    let status = if approved { "approved" } else { "denied" };
+                    let _ = self
+                        .state
+                        .db
+                        .upsert_tool_approval_resolution(
+                            &req.id,
+                            req.channel_id,
+                            Some(actor_id),
+                            "approval",
+                            &req.tool_name,
+                            &payload_json,
+                            status,
+                            Some(&response_json),
+                            req.created_at_ms,
+                            Some(now_epoch_ms()),
+                        )
+                        .await;
+
+                    let _ = self
+                        .state
+                        .dashboard_events
+                        .send(DashboardEvent::ApprovalResolved {
+                            id: req.id,
+                            approved,
+                            resolved_by: actor_id,
+                            reason: None,
+                        });
+                }
+                Err(e) => {
+                    let msg = CreateInteractionResponseMessage::new()
+                        .content(format!("❌ {}", e))
+                        .ephemeral(true);
+                    let _ = component
+                        .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                        .await;
+                }
+            }
+            return;
+        }
+
+        if let Some(id) = custom_id.strip_prefix("v2:open_modal:") {
+            let Some(req) = self.state.bridge.get_modal(id).await else {
+                let msg = CreateInteractionResponseMessage::new()
+                    .content("❌ This form request has expired or was already submitted.")
+                    .ephemeral(true);
+                let _ = component
+                    .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                    .await;
+                return;
+            };
+
+            if !is_authorized_actor(req.authorized_user_id, actor_id, is_guild_moderator) {
+                let msg = CreateInteractionResponseMessage::new()
+                    .content("❌ You are not authorized to open this form.")
+                    .ephemeral(true);
+                let _ = component
+                    .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                    .await;
+                return;
+            }
+
+            let mut rows = Vec::new();
+            for field in req.fields.iter().take(5) {
+                let style = if field.paragraph {
+                    InputTextStyle::Paragraph
+                } else {
+                    InputTextStyle::Short
+                };
+                let mut input = CreateInputText::new(style, &field.label, &field.custom_id)
+                    .required(field.required);
+                if let Some(ref ph) = field.placeholder {
+                    input = input.placeholder(ph);
+                }
+                if let Some(ref def) = field.value {
+                    input = input.value(def);
+                }
+                if let Some(min_len) = field.min_length {
+                    input = input.min_length(min_len);
+                }
+                if let Some(max_len) = field.max_length {
+                    input = input.max_length(max_len);
+                }
+                rows.push(CreateActionRow::InputText(input));
+            }
+
+            let modal = CreateModal::new(format!("v2:modal_submit:{}", req.id), &req.title)
+                .components(rows);
+            if let Err(e) = component
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await
+            {
+                warn!("Failed to open modal {}: {}", req.id, e);
+            }
+        }
+    }
+
+    async fn handle_modal_interaction(&self, ctx: &Context, modal: &ModalInteraction) {
+        let custom_id = modal.data.custom_id.as_str();
+        let Some(id) = custom_id.strip_prefix("v2:modal_submit:") else {
+            return;
+        };
+
+        let actor_id = modal.user.id.get();
+        let is_guild_moderator = modal
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.manage_guild() || p.administrator());
+
+        let mut values = HashMap::new();
+        for row in &modal.data.components {
+            for comp in &row.components {
+                if let ActionRowComponent::InputText(input) = comp {
+                    values.insert(
+                        input.custom_id.clone(),
+                        input.value.clone().unwrap_or_default(),
+                    );
+                }
+            }
+        }
+
+        match self
+            .state
+            .bridge
+            .resolve_modal(id, actor_id, is_guild_moderator, values.clone())
+            .await
+        {
+            Ok(req) => {
+                let updated = components_v2::build_modal_trigger_card(&req, Some(actor_id), false);
+                if components_v2::update_v2_interaction(&ctx.http, modal.id, &modal.token, &updated)
+                    .await
+                    .is_err()
+                {
+                    let msg = CreateInteractionResponseMessage::new()
+                        .content("✅ Form submitted.")
+                        .ephemeral(true);
+                    let _ = modal
+                        .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                        .await;
+                }
+
+                let payload_json = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
+                let response_json = serde_json::to_string(&values).unwrap_or_else(|_| "{}".into());
+                let _ = self
+                    .state
+                    .db
+                    .upsert_tool_approval_resolution(
+                        &req.id,
+                        req.channel_id,
+                        Some(actor_id),
+                        "modal",
+                        &req.title,
+                        &payload_json,
+                        "submitted",
+                        Some(&response_json),
+                        req.created_at_ms,
+                        Some(now_epoch_ms()),
+                    )
+                    .await;
+            }
+            Err(e) => {
+                let msg = CreateInteractionResponseMessage::new()
+                    .content(format!("❌ {}", e))
+                    .ephemeral(true);
+                let _ = modal
+                    .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                    .await;
             }
         }
     }

@@ -1,15 +1,19 @@
+use crate::agent::router::RIG_HARNESS_ID;
+use crate::agent::{BackendRouter, MagpieClient, RigNativeBackend, SessionSpec};
+use crate::bridge::InteractionBridge;
 use crate::config::Config;
+use crate::dashboard::DashboardEvent;
 use crate::db::DbStore;
 use crate::decision::DecisionClient;
 use crate::error::{BotError, BotResult};
-use crate::zeron::models::CreateChatArgs;
-use crate::zeron::ZeronClient;
+use crate::github::GitHubClient;
+use crate::zeron::{ZeronClient, ZeronMcpBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, RwLock};
 use tracing::{debug, info, warn};
 
 fn current_timestamp() -> u64 {
@@ -71,6 +75,10 @@ pub struct AppState {
     pub config: Config,
     pub db: DbStore,
     pub zeron: ZeronClient,
+    pub bridge: InteractionBridge,
+    pub router: BackendRouter,
+    pub github: Option<Arc<GitHubClient>>,
+    pub dashboard_events: broadcast::Sender<DashboardEvent>,
     pub decision: DecisionClient,
     pub http_client: reqwest::Client,
     pub sessions: Arc<RwLock<HashMap<u64, SessionData>>>,
@@ -106,6 +114,42 @@ impl AppState {
             DbStore::open_in_memory().expect("in-memory SQLite initialization must succeed")
         });
 
+        let bridge = InteractionBridge::with_default_ttl_secs(config.approval_timeout_secs);
+        let magpie = MagpieClient::from_config(&config);
+        let mut rig_backend = RigNativeBackend::new(magpie, db.clone())
+            .with_bridge(bridge.clone())
+            .with_default_model(config.default_model.clone())
+            .with_approval_timeout(Duration::from_secs(config.approval_timeout_secs));
+        if !config.discord_token.trim().is_empty() {
+            rig_backend =
+                rig_backend.with_http(Arc::new(serenity::http::Http::new(&config.discord_token)));
+        }
+        let zeron_backend = Arc::new(ZeronMcpBackend::new(zeron.clone()));
+        let router = BackendRouter::new(
+            Some(Arc::new(rig_backend)),
+            zeron_backend,
+            &config.default_backend,
+        );
+
+        let github = if tokio::runtime::Handle::try_current().is_ok() {
+            match GitHubClient::from_config(&config) {
+                Ok(client) => Some(Arc::new(client)),
+                Err(e) => {
+                    warn!(
+                        "Failed to initialize GitHubClient from config: {}; using unauthenticated fallback",
+                        e
+                    );
+                    GitHubClient::with_base_uri(None, None, config.github_repo.clone())
+                        .ok()
+                        .map(Arc::new)
+                }
+            }
+        } else {
+            None
+        };
+
+        let (dashboard_events, _) = broadcast::channel(256);
+
         let decision = DecisionClient::new(
             config.cloudflare_account_id.clone(),
             config.cloudflare_api_token.clone(),
@@ -122,6 +166,10 @@ impl AppState {
             config,
             db,
             zeron,
+            bridge,
+            router,
+            github,
+            dashboard_events,
             decision,
             http_client,
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -247,15 +295,15 @@ impl AppState {
         }
         drop(prefs);
 
-        // Fallback: check config if default_harness matches
-        if harness == self.config.default_harness {
+        // Fallback: check config if default_harness matches (or native rig harness)
+        if harness == self.config.default_harness || harness == RIG_HARNESS_ID {
             if let Some(ref m) = self.config.default_model {
                 return Some(m.clone());
             }
         }
 
-        // Fallback: query Zeron models catalog and take the first model
-        if let Ok(models) = self.zeron.list_models(harness).await {
+        // Fallback: query backend models catalog and take the first model
+        if let Ok(models) = self.router.list_models(harness).await {
             if let Some(first) = models.into_iter().next() {
                 return Some(first.id);
             }
@@ -278,19 +326,19 @@ impl AppState {
 
     /// Determine active or connected harness
     pub async fn resolve_harness(&self) -> String {
-        if let Ok(harnesses) = self.zeron.list_harnesses().await {
-            if harnesses
-                .iter()
-                .any(|h| h.id == self.config.default_harness && h.connected)
-            {
-                self.config.default_harness.clone()
+        let default_h = self
+            .router
+            .resolve_default_harness(&self.config.default_harness);
+        if let Ok(harnesses) = self.router.list_harnesses().await {
+            if harnesses.iter().any(|h| h.id == default_h && h.connected) {
+                default_h
             } else if let Some(connected) = harnesses.iter().find(|h| h.connected) {
                 connected.id.clone()
             } else {
-                self.config.default_harness.clone()
+                default_h
             }
         } else {
-            self.config.default_harness.clone()
+            default_h
         }
     }
 
@@ -308,12 +356,12 @@ impl AppState {
         effort_opt: Option<&str>,
     ) -> BotResult<SessionData> {
         // If an old session existed, archive it
-        let old_chat_id = {
+        let old_session = {
             let mut map = self.sessions.write().await;
-            map.remove(&channel_id).map(|s| s.chat_id)
+            map.remove(&channel_id)
         };
-        if let Some(old_id) = old_chat_id {
-            let _ = self.zeron.archive_chat(&old_id, true).await;
+        if let Some(ref old) = old_session {
+            let _ = self.router.archive(old, true).await;
         }
 
         // Determine harness: override -> last preferred -> resolve default
@@ -350,7 +398,7 @@ impl AppState {
             .await;
 
         info!(
-            "Spawning new project Zeron session for #{} ({}) in directory {} [{}/{:?}.{:?}]",
+            "Spawning new project session for #{} ({}) in directory {} [{}/{:?}.{:?}]",
             channel_name,
             channel_id,
             project_dir,
@@ -361,17 +409,19 @@ impl AppState {
 
         let title = format!("#{} (Project)", channel_name);
 
-        let create_args = CreateChatArgs {
-            kind: Some("chat".to_string()),
-            title: Some(title.clone()),
-            cwd: Some(project_dir.to_string()),
-            harness: Some(selected_harness.clone()),
+        let spec = SessionSpec {
+            channel_id,
+            guild_id,
+            title: title.clone(),
+            project_dir: project_dir.to_string(),
+            harness: selected_harness.clone(),
             model: selected_model.clone(),
-            reasoning: selected_effort.clone(),
-            ..Default::default()
+            effort: selected_effort.clone(),
+            origin: SessionOrigin::Spawn,
+            parent_chat_id: None,
         };
 
-        let resp = self.zeron.create_chat(create_args).await?;
+        let resp = self.router.create_session(&spec).await?;
         let now = current_timestamp();
 
         let session = SessionData {
@@ -430,16 +480,16 @@ impl AppState {
         guild_id: Option<u64>,
     ) -> BotResult<SessionData> {
         // If an old session existed, archive it
-        let old_chat_id = {
+        let old_session = {
             let mut map = self.sessions.write().await;
-            map.remove(&channel_id).map(|s| s.chat_id)
+            map.remove(&channel_id)
         };
-        if let Some(old_id) = old_chat_id {
-            let _ = self.zeron.archive_chat(&old_id, true).await;
+        if let Some(ref old) = old_session {
+            let _ = self.router.archive(old, true).await;
         }
 
         info!(
-            "Spawning new casual tag Zeron session for #{} ({})",
+            "Spawning new casual tag session for #{} ({})",
             channel_name, channel_id
         );
 
@@ -447,21 +497,19 @@ impl AppState {
         let default_model = self.config.default_model.clone();
         let title = format!("#{} (Casual)", channel_name);
 
-        let create_args = CreateChatArgs {
-            kind: Some("chat".to_string()),
-            title: Some(title.clone()),
-            project: None,
-            cwd: None,
-            harness: Some(default_harness.clone()),
+        let spec = SessionSpec {
+            channel_id,
+            guild_id,
+            title: title.clone(),
+            project_dir: String::new(),
+            harness: default_harness.clone(),
             model: default_model.clone(),
-            ..Default::default()
+            effort: None,
+            origin: SessionOrigin::Tag,
+            parent_chat_id: None,
         };
 
-        let resp = self.zeron.create_chat(create_args).await?;
-
-        // Archive session without project as specified in Requirement 2a
-        let _ = self.zeron.archive_chat(&resp.chat_id, true).await;
-
+        let resp = self.router.create_session(&spec).await?;
         let now = current_timestamp();
 
         let session = SessionData {
@@ -482,6 +530,9 @@ impl AppState {
             is_closed: false,
             handoff_context: None,
         };
+
+        // Archive session without project as specified in Requirement 2a
+        let _ = self.router.archive(&session, true).await;
 
         {
             let mut map = self.sessions.write().await;
@@ -504,11 +555,10 @@ impl AppState {
         }
 
         session.is_closed = true;
-        let chat_id = session.chat_id.clone();
         let cloned = session.clone();
         drop(map);
 
-        let _ = self.zeron.archive_chat(&chat_id, true).await;
+        let _ = self.router.archive(&cloned, true).await;
         self.save_sessions().await?;
         Ok(cloned)
     }
@@ -579,7 +629,7 @@ impl AppState {
             map.insert(channel_id, resumed_session.clone());
             drop(map);
 
-            let _ = self.zeron.archive_chat(target_id, false).await;
+            let _ = self.router.archive(&resumed_session, false).await;
             self.save_sessions().await?;
             return Ok(resumed_session);
         }
@@ -597,11 +647,10 @@ impl AppState {
 
         session.is_closed = false;
         session.last_active_at = current_timestamp();
-        let chat_id = session.chat_id.clone();
         let cloned = session.clone();
         drop(map);
 
-        let _ = self.zeron.archive_chat(&chat_id, false).await;
+        let _ = self.router.archive(&cloned, false).await;
         self.save_sessions().await?;
         Ok(cloned)
     }
@@ -674,14 +723,8 @@ impl AppState {
         let title = format!("Thread: {} (Discord)", thread_name);
 
         let resp = self
-            .zeron
-            .create_side_chat(
-                &parent_session.chat_id,
-                Some(&title),
-                Some(&parent_session.project_dir),
-                parent_session.model.as_deref(),
-                Some(&parent_session.harness),
-            )
+            .router
+            .fork_side_session(&parent_session, &title)
             .await?;
 
         let now = current_timestamp();
@@ -741,53 +784,31 @@ impl AppState {
         model_name: &str,
         effort: Option<&str>,
     ) -> BotResult<SessionData> {
-        let (
-            old_chat_id,
-            kind,
-            parent_chat_id,
-            _parent_channel_id,
-            _guild_id,
-            title,
-            project_dir,
-            origin,
-        ) = {
+        let old_session = {
             let map = self.sessions.read().await;
-            let session = map.get(&channel_id).ok_or_else(|| {
-                BotError::Session("No active session found for this channel".into())
-            })?;
-
-            (
-                session.chat_id.clone(),
-                session.kind.clone(),
-                session.parent_chat_id.clone(),
-                session.parent_channel_id,
-                session.guild_id,
-                session.title.clone(),
-                session.project_dir.clone(),
-                session.origin,
-            )
+            map.get(&channel_id)
+                .ok_or_else(|| {
+                    BotError::Session("No active session found for this channel".into())
+                })?
+                .clone()
         };
 
         // Extract recent conversation transcript from the old chat so the new model inherits
         // full memory of the conversation, exactly like Zeron's native provider handoff.
-        // Falls back to SQLite message history if Zeron transcript is empty/unavailable.
-        let zeron_handoff = match self.zeron.read_chat(&old_chat_id, 30, false).await {
-            Ok(transcript) if !transcript.messages.is_empty() => {
+        // Falls back to SQLite message history if backend transcript is empty/unavailable.
+        let backend_handoff = match self.router.read_history(&old_session, 30).await {
+            Ok(messages) if !messages.is_empty() => {
                 let mut history_lines = Vec::new();
-                for m in transcript.messages.iter() {
-                    let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                    // Ignore empty system switch markers
-                    if role == "system" {
+                for m in messages.iter() {
+                    if m.role == "system" {
                         continue;
                     }
-                    if let Some(text) = m.get("text").and_then(|t| t.as_str()) {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            if role == "assistant" {
-                                history_lines.push(format!("Assistant: {}", trimmed));
-                            } else {
-                                history_lines.push(format!("User: {}", trimmed));
-                            }
+                    let trimmed = m.content.trim();
+                    if !trimmed.is_empty() {
+                        if m.role == "assistant" {
+                            history_lines.push(format!("Assistant: {}", trimmed));
+                        } else {
+                            history_lines.push(format!("User: {}", trimmed));
                         }
                     }
                 }
@@ -809,39 +830,36 @@ Tool calls or actions from earlier ran on the previous provider; continue natura
             }
             _ => None,
         };
-        let handoff_context = match zeron_handoff {
+        let handoff_context = match backend_handoff {
             Some(ctx) => Some(ctx),
             None => self
                 .db
-                .format_handoff_context(&old_chat_id, Some(channel_id), 30)
+                .format_handoff_context(&old_session.chat_id, Some(channel_id), 30)
                 .await
                 .ok()
                 .flatten(),
         };
 
-        // Try creating the new Zeron chat session with the updated harness/model.
-        // If Zeron daemon is unavailable (e.g. in offline unit tests), gracefully fall back
+        // Try creating the new backend session with the updated harness/model.
+        // If backend is unavailable (e.g. in offline unit tests), gracefully fall back
         // to retaining the existing chat_id while still updating the metadata.
-        let new_chat_id_opt = if kind == "side" {
-            if let Some(parent_id) = parent_chat_id.as_deref() {
+        let mut target_session = old_session.clone();
+        target_session.harness = harness_name.to_string();
+        target_session.model = Some(model_name.to_string());
+        target_session.effort = effort.map(|e| e.to_string());
+
+        let new_chat_id_opt = if old_session.kind == "side" {
+            if let Some(parent_id) = old_session.parent_chat_id.as_deref() {
+                let mut side_parent = target_session.clone();
+                side_parent.chat_id = parent_id.to_string();
                 match self
-                    .zeron
-                    .create_side_chat(
-                        parent_id,
-                        Some(&title),
-                        if project_dir.is_empty() {
-                            None
-                        } else {
-                            Some(&project_dir)
-                        },
-                        Some(model_name),
-                        Some(harness_name),
-                    )
+                    .router
+                    .fork_side_session(&side_parent, &old_session.title)
                     .await
                 {
                     Ok(side_resp) => Some(side_resp.chat_id),
                     Err(e) => {
-                        warn!("Could not spawn updated side chat in Zeron: {:?}", e);
+                        warn!("Could not spawn updated side chat: {:?}", e);
                         None
                     }
                 }
@@ -849,38 +867,36 @@ Tool calls or actions from earlier ran on the previous provider; continue natura
                 None
             }
         } else {
-            // Main standalone chat
-            let create_args = CreateChatArgs {
-                kind: Some("chat".to_string()),
-                title: Some(title.clone()),
-                cwd: if project_dir.is_empty() {
-                    None
-                } else {
-                    Some(project_dir.clone())
-                },
-                harness: Some(harness_name.to_string()),
+            let spec = SessionSpec {
+                channel_id,
+                guild_id: old_session.guild_id,
+                title: old_session.title.clone(),
+                project_dir: old_session.project_dir.clone(),
+                harness: harness_name.to_string(),
                 model: Some(model_name.to_string()),
-                reasoning: effort.map(|e| e.to_string()),
-                ..Default::default()
+                effort: effort.map(|e| e.to_string()),
+                origin: old_session.origin,
+                parent_chat_id: None,
             };
-            match self.zeron.create_chat(create_args).await {
+            match self.router.create_session(&spec).await {
                 Ok(resp) => {
-                    // If it was a casual tag session, archive it in Zeron so it doesn't clutter projects
-                    if origin == SessionOrigin::Tag {
-                        let _ = self.zeron.archive_chat(&resp.chat_id, true).await;
+                    if old_session.origin == SessionOrigin::Tag {
+                        let mut tag_sess = target_session.clone();
+                        tag_sess.chat_id = resp.chat_id.clone();
+                        let _ = self.router.archive(&tag_sess, true).await;
                     }
                     Some(resp.chat_id)
                 }
                 Err(e) => {
-                    warn!("Could not spawn updated chat in Zeron: {:?}", e);
+                    warn!("Could not spawn updated chat: {:?}", e);
                     None
                 }
             }
         };
 
-        // If a new chat session was successfully created in Zeron, archive the old one
+        // If a new chat session was successfully created, archive the old one
         if new_chat_id_opt.is_some() {
-            let _ = self.zeron.archive_chat(&old_chat_id, true).await;
+            let _ = self.router.archive(&old_session, true).await;
         }
 
         let now = current_timestamp();
@@ -974,13 +990,13 @@ Tool calls or actions from earlier ran on the previous provider; continue natura
         is_thread: bool,
         parent_channel_id: Option<u64>,
     ) -> BotResult<SessionData> {
-        let old_chat_id = {
+        let old_session = {
             let mut map = self.sessions.write().await;
-            map.remove(&channel_id).map(|s| s.chat_id)
+            map.remove(&channel_id)
         };
 
-        if let Some(old_id) = old_chat_id {
-            let _ = self.zeron.archive_chat(&old_id, true).await;
+        if let Some(ref old) = old_session {
+            let _ = self.router.archive(old, true).await;
         }
 
         if is_thread {

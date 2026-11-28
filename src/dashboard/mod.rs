@@ -15,7 +15,6 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tracing::warn;
 
 /// Real-time events broadcast over `/dashboard/ws`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,16 +61,15 @@ pub struct DashboardState {
 
 impl DashboardState {
     pub fn new(app_state: AppState, bridge: Arc<InteractionBridge>) -> Self {
-        let github = match GitHubClient::from_config(&app_state.config) {
-            Ok(client) => Arc::new(client),
-            Err(e) => {
-                warn!("Failed to initialize GitHubClient from config: {}; using unauthenticated fallback", e);
-                Arc::new(
+        let github = app_state.github.clone().unwrap_or_else(|| {
+            match GitHubClient::from_config(&app_state.config) {
+                Ok(client) => Arc::new(client),
+                Err(_) => Arc::new(
                     GitHubClient::with_base_uri(None, None, app_state.config.github_repo.clone())
                         .expect("default octocrab client should build"),
-                )
+                ),
             }
-        };
+        });
         let magpie = Arc::new(MagpieClient::from_config(&app_state.config));
         let discord_http = if app_state.config.discord_token.trim().is_empty() {
             None
@@ -80,7 +78,7 @@ impl DashboardState {
                 &app_state.config.discord_token,
             )))
         };
-        let (events_tx, _) = broadcast::channel(256);
+        let events_tx = app_state.dashboard_events.clone();
         let dashboard_secret = app_state.config.dashboard_secret.clone();
 
         Self {

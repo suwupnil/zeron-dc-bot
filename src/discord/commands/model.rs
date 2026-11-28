@@ -165,7 +165,7 @@ pub async fn autocomplete(
             prefs.last_harness.clone()
         };
 
-        if let Ok(harnesses) = state.zeron.list_harnesses().await {
+        if let Ok(harnesses) = state.router.list_harnesses().await {
             let mut top_choices = Vec::new();
             let mut other_choices = Vec::new();
 
@@ -242,7 +242,7 @@ pub async fn autocomplete(
             prefs.last_model_by_harness.get(&harness).cloned()
         };
 
-        if let Ok(models) = state.zeron.list_models(&harness).await {
+        if let Ok(models) = state.router.list_models(&harness).await {
             let mut top_choices = Vec::new();
             let mut other_choices = Vec::new();
 
@@ -316,7 +316,7 @@ pub async fn autocomplete(
         let mut levels: Vec<String> = Vec::new();
 
         // 1. Try to fetch model-specific reasoning levels from list_models
-        if let Ok(models) = state.zeron.list_models(&harness).await {
+        if let Ok(models) = state.router.list_models(&harness).await {
             if let Some(target_model) = selected_model {
                 if let Some(m) = models.iter().find(|m| m.id == target_model) {
                     levels = m.reasoning_levels.clone();
@@ -330,7 +330,7 @@ pub async fn autocomplete(
 
         // 2. If still empty, check harness reasoning levels from list_harnesses
         if levels.is_empty() {
-            if let Ok(harnesses) = state.zeron.list_harnesses().await {
+            if let Ok(harnesses) = state.router.list_harnesses().await {
                 if let Some(h) = harnesses.iter().find(|h| h.id == harness) {
                     levels = h.reasoning_levels.clone();
                 }

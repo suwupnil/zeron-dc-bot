@@ -15,11 +15,18 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
 
     let content = match session {
         Some(s) => {
-            let live_chat = state.zeron.get_chat(&s.chat_id).await.ok();
-            let live_status = live_chat
-                .as_ref()
-                .and_then(|c| c.status.as_deref())
-                .unwrap_or("idle");
+            let backend = state.router.backend_for_session(&s);
+            let live_status = if backend.backend_id() == "rig" {
+                "native (rig)".to_string()
+            } else {
+                state
+                    .zeron
+                    .get_chat(&s.chat_id)
+                    .await
+                    .ok()
+                    .and_then(|c| c.status)
+                    .unwrap_or_else(|| "idle".to_string())
+            };
 
             let parent_info = if let Some(ref parent_id) = s.parent_chat_id {
                 format!("\n- **Parent Chat:** `{}` (Branch / Side Chat)", parent_id)
