@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::db::DbStore;
 use crate::decision::DecisionClient;
 use crate::error::{BotError, BotResult};
 use crate::zeron::models::CreateChatArgs;
@@ -68,6 +69,7 @@ pub struct SessionData {
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
+    pub db: DbStore,
     pub zeron: ZeronClient,
     pub decision: DecisionClient,
     pub http_client: reqwest::Client,
@@ -84,6 +86,26 @@ impl AppState {
             .parent()
             .map(|p| p.join("preferences.json"))
             .unwrap_or_else(|| PathBuf::from("preferences.json"));
+
+        // If sqlite_db_path is still the default "./zeron.db" while session_storage_path
+        // was customized (e.g., in tests or custom deployments), colocate zeron.db next
+        // to session_storage_path so parallel tests never collide on ./zeron.db.
+        let db_path = if config.sqlite_db_path.as_path() == std::path::Path::new("./zeron.db")
+            && storage_path.as_path() != std::path::Path::new("./sessions.json")
+        {
+            storage_path.with_file_name("zeron.db")
+        } else {
+            config.sqlite_db_path.clone()
+        };
+
+        let db = DbStore::open(&db_path).unwrap_or_else(|e| {
+            warn!(
+                "Failed to open SQLite database at {:?}: {}; falling back to in-memory DB",
+                db_path, e
+            );
+            DbStore::open_in_memory().expect("in-memory SQLite initialization must succeed")
+        });
+
         let decision = DecisionClient::new(
             config.cloudflare_account_id.clone(),
             config.cloudflare_api_token.clone(),
@@ -98,6 +120,7 @@ impl AppState {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             config,
+            db,
             zeron,
             decision,
             http_client,
@@ -108,71 +131,78 @@ impl AppState {
         }
     }
 
-    /// Load persisted sessions and preferences from file on startup
+    /// Load persisted sessions and preferences from SQLite (with zero-downtime JSON import)
     pub async fn load_sessions(&self) -> BotResult<()> {
-        if self.preferences_path.exists() {
-            if let Ok(content) = tokio::fs::read_to_string(&self.preferences_path).await {
-                if let Ok(prefs) = serde_json::from_str::<Preferences>(&content) {
-                    let mut p = self.preferences.write().await;
-                    *p = prefs;
-                    info!("Restored preferences from {:?}", self.preferences_path);
-                }
-            }
+        if let Err(e) = self
+            .db
+            .migrate_legacy_json(&self.storage_path, &self.preferences_path)
+            .await
+        {
+            warn!("Legacy JSON-to-SQLite migration warning: {}", e);
         }
 
-        if !self.storage_path.exists() {
-            return Ok(());
+        if let Some(prefs) = self.db.load_preferences().await? {
+            let mut p = self.preferences.write().await;
+            *p = prefs;
+            info!("Restored preferences from SQLite");
         }
 
-        match tokio::fs::read_to_string(&self.storage_path).await {
-            Ok(content) => match serde_json::from_str::<HashMap<u64, SessionData>>(&content) {
-                Ok(loaded) => {
-                    let count = loaded.len();
-                    let mut map = self.sessions.write().await;
-                    *map = loaded;
-                    info!(
-                        "Restored {} Discord-Zeron session mappings from {:?}",
-                        count, self.storage_path
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to deserialize session state file {:?}: {}",
-                        self.storage_path, e
-                    );
-                }
-            },
-            Err(e) => {
-                warn!(
-                    "Failed to read session state file {:?}: {}",
-                    self.storage_path, e
-                );
-            }
+        let loaded = self.db.list_sessions().await?;
+        let count = loaded.len();
+        if count > 0 {
+            let mut map = self.sessions.write().await;
+            *map = loaded;
+            info!(
+                "Restored {} Discord-Zeron session mappings from SQLite",
+                count
+            );
         }
+
         Ok(())
     }
 
-    /// Persist current sessions to disk
+    /// Persist current sessions to SQLite (and JSON backup)
     pub async fn save_sessions(&self) -> BotResult<()> {
-        let map = self.sessions.read().await;
-        let serialized = serde_json::to_string_pretty(&*map)?;
+        let snapshot = {
+            let map = self.sessions.read().await;
+            map.clone()
+        };
+        let count = snapshot.len();
+        self.db.upsert_all_sessions(snapshot.clone()).await?;
+
+        let serialized = serde_json::to_string_pretty(&snapshot)?;
         if let Some(parent) = self.storage_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
         }
         tokio::fs::write(&self.storage_path, serialized).await?;
-        debug!("Saved {} sessions to {:?}", map.len(), self.storage_path);
+        debug!(
+            "Saved {} sessions to SQLite and {:?}",
+            count, self.storage_path
+        );
         Ok(())
     }
 
-    /// Persist preferences to disk
+    /// Persist preferences to SQLite (and JSON backup)
     pub async fn save_preferences(&self) -> BotResult<()> {
-        let prefs = self.preferences.read().await;
-        let serialized = serde_json::to_string_pretty(&*prefs)?;
+        let snapshot = {
+            let prefs = self.preferences.read().await;
+            prefs.clone()
+        };
+        self.db.save_preferences(snapshot.clone()).await?;
+
+        let serialized = serde_json::to_string_pretty(&snapshot)?;
         if let Some(parent) = self.preferences_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
         }
         tokio::fs::write(&self.preferences_path, serialized).await?;
-        debug!("Saved preferences to {:?}", self.preferences_path);
+        debug!(
+            "Saved preferences to SQLite and {:?}",
+            self.preferences_path
+        );
         Ok(())
     }
 
@@ -740,7 +770,8 @@ impl AppState {
 
         // Extract recent conversation transcript from the old chat so the new model inherits
         // full memory of the conversation, exactly like Zeron's native provider handoff.
-        let handoff_context = match self.zeron.read_chat(&old_chat_id, 30, false).await {
+        // Falls back to SQLite message history if Zeron transcript is empty/unavailable.
+        let zeron_handoff = match self.zeron.read_chat(&old_chat_id, 30, false).await {
             Ok(transcript) if !transcript.messages.is_empty() => {
                 let mut history_lines = Vec::new();
                 for m in transcript.messages.iter() {
@@ -777,6 +808,15 @@ Tool calls or actions from earlier ran on the previous provider; continue natura
                 }
             }
             _ => None,
+        };
+        let handoff_context = match zeron_handoff {
+            Some(ctx) => Some(ctx),
+            None => self
+                .db
+                .format_handoff_context(&old_chat_id, Some(channel_id), 30)
+                .await
+                .ok()
+                .flatten(),
         };
 
         // Try creating the new Zeron chat session with the updated harness/model.
