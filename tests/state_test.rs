@@ -2,13 +2,11 @@ use std::path::PathBuf;
 use tempfile::tempdir;
 use zeron_dc_bot::config::Config;
 use zeron_dc_bot::state::{AppState, SessionData, SessionOrigin};
-use zeron_dc_bot::zeron::ZeronClient;
 
 fn make_test_config(storage_path: PathBuf) -> Config {
     Config {
         discord_token: "mock_token".to_string(),
         application_id: Some(12345),
-        zeron_path: PathBuf::from("/mock/zeron"),
         default_model: Some("gpt-6.1-sol".to_string()),
         default_project_dir: PathBuf::from("/tmp/test-project"),
         session_storage_path: storage_path,
@@ -22,8 +20,7 @@ async fn test_state_persistence_and_restore() {
     let session_file = temp_dir.path().join("sessions.json");
 
     let config = make_test_config(session_file.clone());
-    let zeron = ZeronClient::new(&config.zeron_path);
-    let state = AppState::new(config.clone(), zeron.clone());
+    let state = AppState::new(config.clone());
 
     // Manually insert a session into state
     {
@@ -59,7 +56,7 @@ async fn test_state_persistence_and_restore() {
     assert!(session_file.exists());
 
     // Create a new AppState instance pointing to the same file and load
-    let state2 = AppState::new(config, zeron);
+    let state2 = AppState::new(config);
     state2
         .load_sessions()
         .await
@@ -81,8 +78,7 @@ async fn test_state_dir_and_model_update() {
     let session_file = temp_dir.path().join("sessions.json");
 
     let config = make_test_config(session_file);
-    let zeron = ZeronClient::new(&config.zeron_path);
-    let state = AppState::new(config, zeron);
+    let state = AppState::new(config);
 
     {
         let mut map = state.sessions.write().await;
@@ -127,8 +123,7 @@ async fn test_state_close_and_resume_marking() {
     let session_file = temp_dir.path().join("sessions.json");
 
     let config = make_test_config(session_file.clone());
-    let zeron = ZeronClient::new(&config.zeron_path);
-    let state = AppState::new(config.clone(), zeron.clone());
+    let state = AppState::new(config.clone());
 
     {
         let mut map = state.sessions.write().await;
@@ -164,7 +159,7 @@ async fn test_state_close_and_resume_marking() {
     state.save_sessions().await.unwrap();
 
     // Reload state
-    let state2 = AppState::new(config, zeron);
+    let state2 = AppState::new(config);
     state2.load_sessions().await.unwrap();
 
     let s = state2.get_session(777888).await.unwrap();
@@ -177,8 +172,7 @@ async fn test_take_handoff_context_does_not_deadlock() {
     let temp_dir = tempdir().unwrap();
     let session_file = temp_dir.path().join("sessions.json");
     let config = make_test_config(session_file);
-    let zeron = ZeronClient::new(&config.zeron_path);
-    let state = AppState::new(config, zeron);
+    let state = AppState::new(config);
 
     {
         let mut map = state.sessions.write().await;
@@ -217,4 +211,78 @@ async fn test_take_handoff_context_does_not_deadlock() {
     let s = state.get_session(424242).await.unwrap();
     assert_eq!(s.handoff_context, None);
     assert_eq!(state.take_handoff_context(424242).await, None);
+}
+
+#[tokio::test]
+async fn test_legacy_harness_normalized_to_rig_on_load() {
+    let temp_dir = tempdir().unwrap();
+    let session_file = temp_dir.path().join("sessions.json");
+    let prefs_file = temp_dir.path().join("preferences.json");
+
+    let mut legacy_sessions = std::collections::HashMap::new();
+    legacy_sessions.insert(
+        987654u64,
+        SessionData {
+            chat_id: "legacy-v1-chat".to_string(),
+            kind: "chat".to_string(),
+            parent_chat_id: None,
+            channel_id: 987654,
+            parent_channel_id: None,
+            guild_id: Some(111),
+            title: "#demo".to_string(),
+            project_dir: "/tmp/demo".to_string(),
+            harness: "codex".to_string(),
+            model: Some("magpie/auto/gemini-3.8-flash".to_string()),
+            effort: Some("high".to_string()),
+            created_at: 100,
+            last_active_at: 200,
+            origin: SessionOrigin::Spawn,
+            is_closed: false,
+            handoff_context: None,
+        },
+    );
+    std::fs::write(
+        &session_file,
+        serde_json::to_string_pretty(&legacy_sessions).unwrap(),
+    )
+    .unwrap();
+
+    let mut legacy_prefs = zeron_dc_bot::state::Preferences {
+        last_harness: Some("grok".to_string()),
+        ..Default::default()
+    };
+    legacy_prefs.last_model_by_harness.insert(
+        "grok".to_string(),
+        "magpie/auto/gemini-3.8-flash".to_string(),
+    );
+    legacy_prefs
+        .last_effort_by_harness
+        .insert("grok".to_string(), "high".to_string());
+    std::fs::write(
+        &prefs_file,
+        serde_json::to_string_pretty(&legacy_prefs).unwrap(),
+    )
+    .unwrap();
+
+    let config = make_test_config(session_file);
+    let state = AppState::new(config);
+    state.load_sessions().await.unwrap();
+
+    assert_eq!(state.resolve_harness().await, "rig");
+    assert_eq!(state.get_preferred_harness().await, "rig");
+
+    let restored = state.get_session(987654).await.unwrap();
+    assert_eq!(restored.harness, "rig");
+    assert_eq!(restored.model.as_deref(), Some("auto/gemini-3.8-flash"));
+
+    let prefs = state.preferences.read().await.clone();
+    assert_eq!(prefs.last_harness.as_deref(), Some("rig"));
+    assert_eq!(
+        prefs.last_model_by_harness.get("rig").map(String::as_str),
+        Some("auto/gemini-3.8-flash")
+    );
+    assert_eq!(
+        prefs.last_effort_by_harness.get("rig").map(String::as_str),
+        Some("high")
+    );
 }

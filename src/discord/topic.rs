@@ -1,8 +1,9 @@
+use crate::db::DbStore;
 use crate::error::BotResult;
 use crate::state::AppState;
 use serenity::all::{Channel, ChannelId, ChannelType, Context, EditChannel};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 // Built-in skills list
@@ -35,7 +36,7 @@ pub const DEFAULT_MCP_SERVERS: &[&str] = &[
 ];
 
 /// Collect available skills and MCP servers from installed filesystem paths and Zeron MCP plugins
-pub async fn get_available_skills_and_mcp(state: &AppState) -> (Vec<String>, Vec<String>) {
+pub async fn get_available_skills_and_mcp(_state: &AppState) -> (Vec<String>, Vec<String>) {
     let mut skills_set = BTreeSet::new();
     let mut mcp_set = BTreeSet::new();
 
@@ -61,6 +62,7 @@ pub async fn get_available_skills_and_mcp(state: &AppState) -> (Vec<String>, Vec
     }
 
     // 3. Built-in standard MCP servers
+    mcp_set.insert("discord-control".to_string());
     for m in DEFAULT_MCP_SERVERS {
         mcp_set.insert(m.to_string());
     }
@@ -68,17 +70,118 @@ pub async fn get_available_skills_and_mcp(state: &AppState) -> (Vec<String>, Vec
     // 4. Discover MCP server configuration files (.mcp.json, mcp_config.json)
     discover_mcps_from_filesystem(&home, &mut mcp_set);
 
-    // 5. Installed plugins from Zeron MCP daemon
-    if let Ok(plugins) = state.zeron.list_plugins().await {
-        for p in plugins {
-            mcp_set.insert(p.id);
-        }
-    }
-
     (
         skills_set.into_iter().collect(),
         mcp_set.into_iter().collect(),
     )
+}
+
+fn candidate_skill_dirs(home: &str) -> Vec<String> {
+    vec![
+        format!("{}/.gemini/antigravity-cli/builtin/skills", home),
+        format!("{}/.gemini/config/skills", home),
+        format!("{}/.hermes/hermes-agent/skills", home),
+        format!("{}/.zeron/skills", home),
+        format!("{}/.config/skills", home),
+        format!("{}/.codex/skills", home),
+        "./skills".to_string(),
+    ]
+}
+
+fn find_skill_file(dir: &Path) -> Option<PathBuf> {
+    for name in ["SKILL.md", "skill.md", "skills.md"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn collect_skill_files_recursive(
+    dir: &Path,
+    found: &mut BTreeMap<String, PathBuf>,
+    depth: usize,
+    max_depth: usize,
+) {
+    if depth > max_depth || !dir.exists() || !dir.is_dir() {
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let sub_path = entry.path();
+            if sub_path.is_dir() {
+                if let Some(skill_file) = find_skill_file(&sub_path) {
+                    found.entry(name).or_insert(skill_file);
+                } else {
+                    collect_skill_files_recursive(&sub_path, found, depth + 1, max_depth);
+                }
+            }
+        }
+    }
+}
+
+fn extract_skill_summary(content: &str) -> (String, String) {
+    let trimmed = content.trim();
+    let mut description = String::new();
+
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let frontmatter = &rest[..end_idx];
+            for line in frontmatter.lines() {
+                let l = line.trim();
+                if let Some(val) = l.strip_prefix("description:") {
+                    description = val.trim().trim_matches('"').trim_matches('\'').to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    if description.is_empty() {
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if l.is_empty() || l == "---" || l.starts_with('#') {
+                continue;
+            }
+            description = l.chars().take(180).collect();
+            break;
+        }
+    }
+
+    let preview: String = trimmed.chars().take(500).collect();
+    (description, preview)
+}
+
+/// Scan local skill directories and upsert `SKILL.md` metadata into SQLite FTS5.
+pub async fn sync_skills_to_db(db: &DbStore) -> BotResult<usize> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let dirs = candidate_skill_dirs(&home);
+    let mut found = BTreeMap::new();
+    for dir in &dirs {
+        collect_skill_files_recursive(Path::new(dir), &mut found, 0, 3);
+    }
+
+    let mut count = 0usize;
+    for (name, path) in found {
+        if let Ok(content) = tokio::fs::read_to_string(&path).await {
+            let (description, preview) = extract_skill_summary(&content);
+            let path_str = path.to_string_lossy().to_string();
+            if db
+                .upsert_skill(&name, &path_str, &description, &preview, "filesystem")
+                .await
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn scan_skills_recursive(
@@ -93,23 +196,16 @@ fn scan_skills_recursive(
 
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if let Ok(ft) = entry.file_type() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                if ft.is_dir() {
-                    let sub_path = entry.path();
-                    // If directory contains a SKILL.md, it is a skill
-                    if sub_path.join("SKILL.md").exists()
-                        || sub_path.join("skill.md").exists()
-                        || sub_path.join("skills.md").exists()
-                    {
-                        skills.insert(name);
-                    } else {
-                        // Recursively scan subcategories (e.g. skills/creative/p5js)
-                        scan_skills_recursive(&sub_path, skills, depth + 1, max_depth);
-                    }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let sub_path = entry.path();
+            if sub_path.is_dir() {
+                if find_skill_file(&sub_path).is_some() {
+                    skills.insert(name);
+                } else {
+                    scan_skills_recursive(&sub_path, skills, depth + 1, max_depth);
                 }
             }
         }
@@ -179,7 +275,7 @@ pub async fn update_channel_topic(
 
     let effort_name = session.effort.as_deref().unwrap_or("default");
 
-    let topic_content = format!("{}/{}.{}", session.harness, model_name, effort_name);
+    let topic_content = format!("{}.{}", model_name, effort_name);
 
     info!(
         "Updating topic for channel {} (origin: {:?}): {}",
@@ -221,4 +317,50 @@ pub async fn clear_channel_topic(ctx: &Context, channel_id: u64) -> BotResult<()
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_extract_skill_summary_frontmatter_and_fallback() {
+        let with_fm = "---\nname: demo\ndescription: \"Build awesome apps\"\n---\n# Heading\nBody";
+        let (desc, preview) = extract_skill_summary(with_fm);
+        assert_eq!(desc, "Build awesome apps");
+        assert!(preview.contains("# Heading"));
+
+        let no_fm = "# Title\n\nHelpful standalone skill line.";
+        let (desc2, _) = extract_skill_summary(no_fm);
+        assert_eq!(desc2, "Helpful standalone skill line.");
+    }
+
+    #[test]
+    fn test_collect_skill_files_follows_symlinks() {
+        let dir = tempdir().unwrap();
+        let target_dir = dir.path().join("library/my-skill");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(
+            target_dir.join("SKILL.md"),
+            "---\ndescription: Linked\n---\n",
+        )
+        .unwrap();
+
+        let skills_root = dir.path().join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, skills_root.join("my-skill")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(
+            skills_root.join("my-skill/SKILL.md"),
+            "---\ndescription: Linked\n---\n",
+        )
+        .unwrap();
+
+        let mut found = BTreeMap::new();
+        collect_skill_files_recursive(&skills_root, &mut found, 0, 2);
+        assert!(found.contains_key("my-skill"));
+    }
 }

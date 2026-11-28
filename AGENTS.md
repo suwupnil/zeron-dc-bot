@@ -6,17 +6,17 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
 
 ## 1. System Mission & Overview
 
-`zeron-dc-bot` is a high-performance, asynchronous Rust bridge and native AI OS layer between **Discord**, **Magpie `/v1`**, and **Zeron** (a local multi-agent execution engine). It transforms Discord channels and threads into persistent, interactive workspaces powered by either the native Rust `RigNativeBackend` (`rig-core` / `rig-agent` over Magpie `/v1`) or local/cloud Zeron agent harnesses (`ZeronMcpBackend` via `zeron mcp`).
+`zeron-dc-bot` is a high-performance, asynchronous Rust bridge and native AI OS layer between **Discord** and **Magpie `/v1`**. It transforms Discord channels and threads into persistent, interactive workspaces powered 100% natively in Rust by `RigNativeBackend` (`rig-core` / `rig-agent` over Magpie `/v1`).
 
 ### Key Highlights
-- **Dual-Backend Execution (`BackendRouter`):** Routes `"rig"` sessions to `RigNativeBackend` (native Rust `rig-core` agent loop with workspace/shell/memory tools over Magpie `/v1`) and all other harnesses (`codex`, `claude-code`, `devin`, etc.) to `ZeronMcpBackend` (`zeron mcp` stdio JSON-RPC 2.0).
+- **Native Rust Execution (`BackendRouter`):** Routes all sessions to `RigNativeBackend` (native Rust `rig-core` agent loop with workspace/shell/memory tools over Magpie `/v1`).
 - **SQLite + FTS5 Persistence (`DbStore`):** Unified SQLite WAL database (`./zeron.db`) storing `sessions`, `messages`, `memory_entries` + `memory_fts`, `skills` + `skills_fts`, `channel_skills`, `tool_approvals`, and `github_sync_state`.
 - **Embedded `axum` Control Plane (`127.0.0.1:7690`):** Serves `/mcp` (`rmcp 3.12` Streamable HTTP Discord Control MCP protected by `MCP_AUTH_TOKEN`), `/dashboard` (zero-Node Embedded Activity SPA + `/dashboard/api/*` + `/dashboard/ws` protected by `DASHBOARD_SECRET`), and `/healthz`.
 - **Safety Rails (`InteractionBridge` + Components V2):** Thread-safe single-use `oneshot` approval and modal bridge backed by Discord `IS_COMPONENTS_V2` interactive cards (`[Approve]` / `[Deny]` and modal forms).
 - **GitHub Sync (`octocrab`):** Syncs PRs, issues, and workflow runs into SQLite and optionally provisions/updates Discord channels and forums (`sync_repo_to_discord`).
 - **Intelligent Cloudflare Decision Gateway:** Filters multi-user chatter using Cloudflare Workers AI (`@cf/cloudflare/clef-flash`) and a conversational heuristic fallback to prevent bot spam while staying active when needed.
 - **Dynamic Branching Side Chats:** Discord threads automatically fork into side chats, inheriting parent project context without polluting the primary workspace branch.
-- **Zero-Friction Channel Topics:** Synchronizes channel topics to `<harness>/<model>.<effort>`.
+- **Zero-Friction Channel Topics:** Synchronizes channel topics to `<model>.<effort>`.
 
 ---
 
@@ -79,11 +79,10 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
 | [`src/media/`](/zeron-dc-bot/src/media/) | Multimodal attachment pipeline (`mod.rs`, `transcribe.rs`, `ocr.rs`, `prompt.rs`): disk cache, ffmpeg 16kHz WAV + Groq/Cloudflare/OpenAI STT, Cloudflare/Tesseract OCR, and local path prompt assembly. |
 | [`src/state.rs`](/zeron-dc-bot/src/state.rs) | Thread-safe `AppState` coordinating `DbStore`, `BackendRouter`, `InteractionBridge`, `GitHubClient`, `DecisionClient`, and `DashboardEvent` broadcast channel. |
 | [`src/error.rs`](/zeron-dc-bot/src/error.rs) | Structured error definitions (`BotError`, `BotResult`) with `thiserror`. |
-| [`src/zeron/`](/zeron-dc-bot/src/zeron/) | `ZeronClient` stdio JSON-RPC 2.0 MCP client (`client.rs`), schemas (`models.rs`), and `ZeronMcpBackend` adapter (`backend.rs`). |
 | [`src/discord/handler.rs`](/zeron-dc-bot/src/discord/handler.rs) | Serenity `EventHandler` implementing slash command routing, multimodal message triage, thread forking, and Components V2 button/modal callbacks. |
 | [`src/discord/components_v2.rs`](/zeron-dc-bot/src/discord/components_v2.rs) | Raw Discord Components V2 builders (`IS_COMPONENTS_V2`, `Container`, `TextDisplay`, `Separator`, `Section`, `ActionRow`, `Button`, `StringSelect`). |
 | [`src/discord/formatter.rs`](/zeron-dc-bot/src/discord/formatter.rs) | 2000-character boundary splitter preserving markdown code fences (` ``` `). |
-| [`src/discord/topic.rs`](/zeron-dc-bot/src/discord/topic.rs) | Channel topic synchronization (`<harness>/<model>.<effort>`) and recursive skill/MCP scanner. |
+| [`src/discord/topic.rs`](/zeron-dc-bot/src/discord/topic.rs) | Channel topic synchronization (`<model>.<effort>`) and recursive skill/MCP scanner + SQLite FTS5 skill indexer. |
 | [`src/discord/commands/`](/zeron-dc-bot/src/discord/commands/) | Slash commands: `spawn`, `close`, `resume`, `model`, `effort`, `skills`, `mcp`, `memory`, `open`, `magpie`, `terminal`, `status`, `interrupt`, `help`. |
 | [`scripts/`](/zeron-dc-bot/scripts) | Automated installation scripts for Linux/macOS VMs (`scripts/install.sh`). |
 | [`cloudflare/`](/zeron-dc-bot/cloudflare) | Cloudflare Worker reverse-proxy for Discord Embedded Activities (`/magpie`, `/terminal`, `/open` -> `/dashboard/*`, WebSocket proxy). |
@@ -154,28 +153,21 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
      - /absolute/path/to/media_cache/.../doc.pdf
      ```
 
-### 4.4 Harness & Model Autocomplete Rules
+### 4.4 Model & Effort Autocomplete Rules
 - **`/model` arguments:**
-  1. `harness` *(optional)*
-  2. `model` *(optional)*
-  3. `effort` *(optional)*
+  1. `model` *(optional)*
+  2. `effort` *(optional)*
   - Running `/model` without arguments automatically shifts to the previously chosen model configuration (or default).
-- **Harness Autocomplete:**
-  - Mock internal fixtures (`id == "mock"`) are strictly excluded.
-  - Harnesses with `installed == false` are hidden.
-  - Harnesses with `signed_in == false` are marked `<Name> (not signed in)`.
-  - Fully ready harnesses appear cleanly as `<Name>`.
-  - The `available` flag is ignored.
 - **Model Autocomplete:**
-  - Dynamically queries `list_models` for the selected harness.
+  - Dynamically queries Magpie `/v1/models` (`RigNativeBackend`), displaying up to 25 matching choices (filtered live as the user types).
 - **Effort Autocomplete:**
-  - Queries `reasoningLevels` from `list_models` and `list_harnesses`.
+  - Queries `reasoningLevels` from the selected Magpie model (falling back to `low`, `medium`, `high`, `max`).
 - **Channel Topic Sync:**
-  - Format: `<harness>/<model>.<effort>`.
+  - Format: `<model>.<effort>`.
   - Skills and MCP lists are never shown in the channel topic.
 
 ### 4.5 `/effort` Command
-- Allows quick switching of thinking/reasoning levels for the currently active harness and model without needing to re-enter them.
+- Allows quick switching of thinking/reasoning levels for the currently active model without needing to re-enter it.
 - Updates the channel topic upon change.
 
 ### 4.6 Ephemeral Tools (`/skills` and `/mcp`)
@@ -260,7 +252,6 @@ journalctl -u zeron-dc-bot -f
 ## 6. Guidelines for Autonomous Agents
 
 When modifying this repository:
-1. **Preserve JSON-RPC Schema Integrity:** Do not change field naming in [`src/zeron/models.rs`](/zeron-dc-bot/src/zeron/models.rs) without verifying against `zeron mcp` tools.
-2. **Maintain Discord 2000-Char Safety:** Always use `MessageChunker::chunk` when sending assistant messages to avoid Discord API errors.
+1. **Maintain Discord 2000-Char Safety:** Always use `MessageChunker::chunk` when sending assistant messages to avoid Discord API errors.
 3. **Keep Tests Green:** All unit tests in `src/` and integration tests in `tests/` must pass before pushing or deploying.
 4. **Never Expose Secrets:** Ensure tokens in `.env` are never logged, echoed, or checked into version control.

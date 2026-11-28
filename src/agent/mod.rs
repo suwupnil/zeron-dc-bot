@@ -30,21 +30,6 @@ pub struct HarnessInfo {
     pub access_modes: Vec<String>,
 }
 
-impl From<crate::zeron::models::HarnessInfo> for HarnessInfo {
-    fn from(h: crate::zeron::models::HarnessInfo) -> Self {
-        Self {
-            id: h.id,
-            name: h.name,
-            available: h.available,
-            connected: h.connected,
-            installed: h.installed,
-            signed_in: h.signed_in,
-            reasoning_levels: h.reasoning_levels,
-            access_modes: h.access_modes,
-        }
-    }
-}
-
 /// Metadata describing a model exposed by a harness.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelInfo {
@@ -53,17 +38,6 @@ pub struct ModelInfo {
     pub description: Option<String>,
     #[serde(default)]
     pub reasoning_levels: Vec<String>,
-}
-
-impl From<crate::zeron::models::ModelInfo> for ModelInfo {
-    fn from(m: crate::zeron::models::ModelInfo) -> Self {
-        Self {
-            id: m.id,
-            label: m.label,
-            description: m.description,
-            reasoning_levels: m.reasoning_levels,
-        }
-    }
 }
 
 /// Parameters for creating a new backend session.

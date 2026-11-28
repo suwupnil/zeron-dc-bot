@@ -16,7 +16,7 @@ use rig_core::message::{AssistantContent, Message, ToolResultContent};
 use rig_core::providers::openai::{OpenAIConfig, Route};
 use rig_core::streaming::{Item, StreamEvent};
 use serenity::http::Http;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
@@ -30,6 +30,7 @@ use crate::agent::{
     HarnessInfo, MagpieClient, ModelInfo, RecordedToolCall, SessionSpec,
 };
 use crate::bridge::InteractionBridge;
+use crate::dashboard::DashboardEvent;
 use crate::db::DbStore;
 use crate::error::{BotError, BotResult};
 use crate::state::{SessionData, SessionOrigin};
@@ -195,6 +196,7 @@ pub struct RigNativeBackend {
     default_model: Option<String>,
     approval_timeout: Duration,
     approval_hook: Option<Arc<dyn ApprovalHook>>,
+    dashboard_events: Option<broadcast::Sender<DashboardEvent>>,
     mcp_endpoints: Vec<McpEndpointConfig>,
     active_cancellations: Arc<Mutex<HashMap<u64, CancellationToken>>>,
 }
@@ -209,6 +211,7 @@ impl RigNativeBackend {
             default_model: None,
             approval_timeout: Duration::from_secs(300),
             approval_hook: None,
+            dashboard_events: None,
             mcp_endpoints: Vec::new(),
             active_cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -241,6 +244,11 @@ impl RigNativeBackend {
         self
     }
 
+    pub fn with_dashboard_events(mut self, tx: broadcast::Sender<DashboardEvent>) -> Self {
+        self.dashboard_events = Some(tx);
+        self
+    }
+
     pub fn with_mcp_endpoint(
         mut self,
         url: impl Into<String>,
@@ -262,7 +270,7 @@ impl RigNativeBackend {
             .model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
         {
             return Ok(m.to_string());
         }
@@ -270,7 +278,7 @@ impl RigNativeBackend {
             .default_model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
         {
             return Ok(m.to_string());
         }
@@ -328,19 +336,33 @@ impl RigNativeBackend {
         session: &SessionData,
         prompt: &str,
         workspace_root: &std::path::Path,
+        has_workspace: bool,
     ) -> String {
-        let mut sections = vec![format!(
-            "You are Zeron, a native Rust AI engineering assistant running inside Discord.\n\
-             Workspace directory: {}\n\
-             Session ID: {}\n\
-             Guidelines:\n\
-             - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
-             - write_file, edit_file, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
-             - Use memory_search and memory_save to recall or store durable facts.\n\
-             - Use skill_read when you need the full SKILL.md instructions for an available skill.",
-            workspace_root.display(),
-            session.chat_id
-        )];
+        let base_prompt = if has_workspace {
+            format!(
+                "You are Zeron, a native Rust AI engineering assistant running inside Discord.\n\
+                 Workspace directory: {}\n\
+                 Session ID: {}\n\
+                 Guidelines:\n\
+                 - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
+                 - write_file, edit_file, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
+                 - Use memory_search and memory_save to recall or store durable facts.\n\
+                 - Use skill_read when you need the full SKILL.md instructions for an available skill.",
+                workspace_root.display(),
+                session.chat_id
+            )
+        } else {
+            format!(
+                "You are Zeron, a helpful AI assistant running inside Discord.\n\
+                 Session ID: {}\n\
+                 Guidelines:\n\
+                 - Respond naturally and concisely.\n\
+                 - Use memory_search and memory_save when asked to recall or store durable facts.\n\
+                 - Use skill_read when you need instructions for an available skill.",
+                session.chat_id
+            )
+        };
+        let mut sections = vec![base_prompt];
 
         if let Some(ref handoff) = session.handoff_context {
             if !handoff.trim().is_empty() {
@@ -521,6 +543,8 @@ impl AgentBackend for RigNativeBackend {
         };
 
         let model_id = self.resolve_model_id(session).await?;
+        let has_workspace =
+            session.origin == SessionOrigin::Spawn || !session.project_dir.trim().is_empty();
         let workspace_root = if session.project_dir.trim().is_empty() {
             std::env::current_dir()?
         } else {
@@ -528,7 +552,9 @@ impl AgentBackend for RigNativeBackend {
         };
 
         let headers = self.magpie.caller_headers(
-            Some(&workspace_root.to_string_lossy()),
+            has_workspace
+                .then(|| workspace_root.to_string_lossy().into_owned())
+                .as_deref(),
             Some(&session.chat_id),
             session.effort.as_deref(),
         );
@@ -541,7 +567,7 @@ impl AgentBackend for RigNativeBackend {
 
         let history = self.load_rig_history(session).await?;
         let preamble = self
-            .build_system_preamble(session, prompt, &workspace_root)
+            .build_system_preamble(session, prompt, &workspace_root, has_workspace)
             .await;
 
         let mut tool_ctx =
@@ -556,17 +582,26 @@ impl AgentBackend for RigNativeBackend {
         if let Some(ref hook) = self.approval_hook {
             tool_ctx = tool_ctx.with_approval_hook(Arc::clone(hook));
         }
+        if let Some(ref tx) = self.dashboard_events {
+            tool_ctx = tool_ctx.with_dashboard_events(tx.clone());
+        }
 
         let mut builder = AgentBuilder::new(model)
             .name("zeron-rig-agent")
             .preamble(preamble)
-            .default_max_turns(DEFAULT_MAX_AGENT_TURNS)
-            .tool(ReadFileTool::new(tool_ctx.clone()))
-            .tool(ListDirTool::new(tool_ctx.clone()))
-            .tool(GrepTool::new(tool_ctx.clone()))
-            .tool(WriteFileTool::new(tool_ctx.clone()))
-            .tool(EditFileTool::new(tool_ctx.clone()))
-            .tool(ShellExecTool::new(tool_ctx.clone()))
+            .default_max_turns(DEFAULT_MAX_AGENT_TURNS);
+
+        if has_workspace {
+            builder = builder
+                .tool(ReadFileTool::new(tool_ctx.clone()))
+                .tool(ListDirTool::new(tool_ctx.clone()))
+                .tool(GrepTool::new(tool_ctx.clone()))
+                .tool(WriteFileTool::new(tool_ctx.clone()))
+                .tool(EditFileTool::new(tool_ctx.clone()))
+                .tool(ShellExecTool::new(tool_ctx.clone()));
+        }
+
+        builder = builder
             .tool(MemorySearchTool::new(tool_ctx.clone()))
             .tool(MemorySaveTool::new(tool_ctx.clone()))
             .tool(SkillReadTool::new(tool_ctx));
@@ -998,5 +1033,27 @@ mod tests {
             .expect("interrupt should cancel promptly")
             .unwrap();
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_rig_resolve_model_treats_default_as_unset_and_tag_excludes_workspace_tools() {
+        let tmp = TempDir::new().unwrap();
+        let db = DbStore::open_in_memory().unwrap();
+        let (base_url, _) = spawn_mock_magpie(0).await;
+        let magpie = MagpieClient::new(base_url, None);
+        let backend = RigNativeBackend::new(magpie, db);
+
+        let mut session = test_session(tmp.path(), 999);
+        session.model = Some("default".to_string());
+        let resolved = backend.resolve_model_id(&session).await.unwrap();
+        assert_eq!(resolved, "mock-gpt");
+
+        session.origin = SessionOrigin::Tag;
+        session.project_dir = String::new();
+        let preamble = backend
+            .build_system_preamble(&session, "hello", tmp.path(), false)
+            .await;
+        assert!(!preamble.contains("Workspace directory:"));
+        assert!(!preamble.contains("write_file, edit_file, and shell_exec"));
     }
 }

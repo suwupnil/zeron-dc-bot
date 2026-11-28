@@ -4,7 +4,6 @@ use tempfile::tempdir;
 use zeron_dc_bot::config::Config;
 use zeron_dc_bot::db::{DbStore, NewMessage};
 use zeron_dc_bot::state::{AppState, Preferences, SessionData, SessionOrigin};
-use zeron_dc_bot::zeron::ZeronClient;
 
 #[tokio::test]
 async fn test_wal_pragmas_and_schema_migrations() {
@@ -111,8 +110,7 @@ async fn test_legacy_json_to_sqlite_migration_via_app_state() {
         sqlite_db_path: db_path.clone(),
         ..Default::default()
     };
-    let zeron = ZeronClient::new(&config.zeron_path);
-    let state = AppState::new(config.clone(), zeron.clone());
+    let state = AppState::new(config.clone());
     state.load_sessions().await.unwrap();
 
     // Legacy JSON files are preserved intact as backups
@@ -380,7 +378,6 @@ fn test_app_state_new_falls_back_to_in_memory_if_db_path_uncreatable() {
         sqlite_db_path: PathBuf::from("/dev/null/cannot-create-dir/zeron.db"),
         ..Default::default()
     };
-    let zeron = ZeronClient::new(&config.zeron_path);
-    let state = AppState::new(config, zeron);
+    let state = AppState::new(config);
     assert!(state.db.path().is_none());
 }

@@ -1,5 +1,6 @@
 use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
 use crate::dashboard::DashboardEvent;
+use crate::db::NewMessage;
 use crate::discord::commands::{
     close, effort, help, interrupt, magpie, mcp, memory, model, open, resume, skills, spawn,
     status, terminal,
@@ -638,7 +639,7 @@ impl EventHandler for Handler {
         );
 
         let formatted_user_msg = if let Some(handoff) = handoff_context_opt {
-            // If the user recently switched models/harnesses, inject the handoff context
+            // If the user recently switched models, inject the handoff context
             format!(
                 "{}\n\n[Current User Message]:\n{}",
                 handoff, assembled_prompt
@@ -649,7 +650,7 @@ impl EventHandler for Handler {
                 assembled_prompt
             )
         } else {
-            assembled_prompt
+            assembled_prompt.clone()
         };
 
         // Send through BackendRouter and forward streaming events to Dashboard
@@ -714,7 +715,7 @@ impl EventHandler for Handler {
                 // All thought lines prefixed with -# so that it appears small in Discord
                 let mut full_output = String::new();
                 if is_spawn_origin {
-                    if let Some(reasoning) = reasoning_opt {
+                    if let Some(ref reasoning) = reasoning_opt {
                         for line in reasoning.lines() {
                             let l = line.trim();
                             if l.is_empty() {
@@ -737,6 +738,7 @@ impl EventHandler for Handler {
                     serenity::all::MessageType::Regular | serenity::all::MessageType::InlineReply
                 );
 
+                let mut first_sent_msg_id: Option<u64> = None;
                 let chunks = MessageChunker::split_message(&full_output, 1950);
                 for (i, chunk) in chunks.iter().enumerate() {
                     if chunk.trim().is_empty() {
@@ -746,14 +748,77 @@ impl EventHandler for Handler {
                     if i == 0 && can_reference {
                         create_msg = create_msg.reference_message(&msg);
                     }
-                    if let Err(e) = msg.channel_id.send_message(&ctx.http, create_msg).await {
-                        warn!("Failed to send Discord reply with reference: {}. Retrying without reference...", e);
-                        let fallback_msg = CreateMessage::new().content(chunk);
-                        if let Err(fe) = msg.channel_id.send_message(&ctx.http, fallback_msg).await
-                        {
-                            error!("Failed to send Discord reply chunk: {}", fe);
+                    match msg.channel_id.send_message(&ctx.http, create_msg).await {
+                        Ok(sent) => {
+                            if first_sent_msg_id.is_none() {
+                                first_sent_msg_id = Some(sent.id.get());
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Failed to send Discord reply with reference: {}. Retrying without reference...", e);
+                            let fallback_msg = CreateMessage::new().content(chunk);
+                            match msg.channel_id.send_message(&ctx.http, fallback_msg).await {
+                                Ok(sent) => {
+                                    if first_sent_msg_id.is_none() {
+                                        first_sent_msg_id = Some(sent.id.get());
+                                    }
+                                }
+                                Err(fe) => {
+                                    error!("Failed to send Discord reply chunk: {}", fe);
+                                }
+                            }
                         }
                     }
+                }
+
+                // Persist user & assistant messages in SQLite for multi-turn memory, handoff, and Dashboard transcripts
+                let tool_calls_json = if output.tool_calls.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&output.tool_calls).ok()
+                };
+                if let Err(e) = self
+                    .state
+                    .db
+                    .append_message(NewMessage {
+                        channel_id,
+                        chat_id: &session.chat_id,
+                        role: "user",
+                        author_name: Some(&msg.author.name),
+                        content: &assembled_prompt,
+                        reasoning: None,
+                        tool_calls_json: None,
+                        attachments_json: None,
+                        discord_message_id: Some(msg.id.get()),
+                        created_at: None,
+                    })
+                    .await
+                {
+                    warn!("Failed to persist user message in SQLite: {}", e);
+                }
+                let persisted_reply = if reply_text.trim().is_empty() {
+                    "*(Done)*"
+                } else {
+                    reply_text.as_str()
+                };
+                if let Err(e) = self
+                    .state
+                    .db
+                    .append_message(NewMessage {
+                        channel_id,
+                        chat_id: &session.chat_id,
+                        role: "assistant",
+                        author_name: Some("Zeron"),
+                        content: persisted_reply,
+                        reasoning: reasoning_opt.as_deref(),
+                        tool_calls_json: tool_calls_json.as_deref(),
+                        attachments_json: None,
+                        discord_message_id: first_sent_msg_id,
+                        created_at: None,
+                    })
+                    .await
+                {
+                    warn!("Failed to persist assistant message in SQLite: {}", e);
                 }
             }
             Err(e) => {

@@ -7,7 +7,6 @@ use crate::db::DbStore;
 use crate::decision::DecisionClient;
 use crate::error::{BotError, BotResult};
 use crate::github::GitHubClient;
-use crate::zeron::{ZeronClient, ZeronMcpBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -70,11 +69,24 @@ pub struct SessionData {
     pub handoff_context: Option<String>,
 }
 
+fn local_mcp_url(bind: &str) -> String {
+    let trimmed = bind.trim();
+    let host_port = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{}", port)
+    } else if let Some(port) = trimmed.strip_prefix("[::]:") {
+        format!("127.0.0.1:{}", port)
+    } else if let Some(port) = trimmed.strip_prefix(":::") {
+        format!("127.0.0.1:{}", port)
+    } else {
+        trimmed.to_string()
+    };
+    format!("http://{}/mcp", host_port)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
     pub db: DbStore,
-    pub zeron: ZeronClient,
     pub bridge: InteractionBridge,
     pub router: BackendRouter,
     pub github: Option<Arc<GitHubClient>>,
@@ -88,7 +100,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, zeron: ZeronClient) -> Self {
+    pub fn new(config: Config) -> Self {
         let storage_path = config.session_storage_path.clone();
         let preferences_path = storage_path
             .parent()
@@ -114,22 +126,23 @@ impl AppState {
             DbStore::open_in_memory().expect("in-memory SQLite initialization must succeed")
         });
 
+        let (dashboard_events, _) = broadcast::channel(256);
         let bridge = InteractionBridge::with_default_ttl_secs(config.approval_timeout_secs);
         let magpie = MagpieClient::from_config(&config);
         let mut rig_backend = RigNativeBackend::new(magpie, db.clone())
             .with_bridge(bridge.clone())
             .with_default_model(config.default_model.clone())
-            .with_approval_timeout(Duration::from_secs(config.approval_timeout_secs));
+            .with_approval_timeout(Duration::from_secs(config.approval_timeout_secs))
+            .with_dashboard_events(dashboard_events.clone());
         if !config.discord_token.trim().is_empty() {
-            rig_backend =
-                rig_backend.with_http(Arc::new(serenity::http::Http::new(&config.discord_token)));
+            rig_backend = rig_backend
+                .with_http(Arc::new(serenity::http::Http::new(&config.discord_token)))
+                .with_mcp_endpoint(
+                    local_mcp_url(&config.internal_http_bind),
+                    Some(config.mcp_auth_token.clone()),
+                );
         }
-        let zeron_backend = Arc::new(ZeronMcpBackend::new(zeron.clone()));
-        let router = BackendRouter::new(
-            Some(Arc::new(rig_backend)),
-            zeron_backend,
-            &config.default_backend,
-        );
+        let router = BackendRouter::new(Arc::new(rig_backend));
 
         let github = if tokio::runtime::Handle::try_current().is_ok() {
             match GitHubClient::from_config(&config) {
@@ -148,8 +161,6 @@ impl AppState {
             None
         };
 
-        let (dashboard_events, _) = broadcast::channel(256);
-
         let decision = DecisionClient::new(
             config.cloudflare_account_id.clone(),
             config.cloudflare_api_token.clone(),
@@ -165,7 +176,6 @@ impl AppState {
         Self {
             config,
             db,
-            zeron,
             bridge,
             router,
             github,
@@ -189,13 +199,60 @@ impl AppState {
             warn!("Legacy JSON-to-SQLite migration warning: {}", e);
         }
 
+        let normalize_to_rig = true;
+
         if let Some(prefs) = self.db.load_preferences().await? {
-            let mut p = self.preferences.write().await;
-            *p = prefs;
+            let mut prefs = prefs;
+            let mut prefs_changed = false;
+            if normalize_to_rig {
+                if let Some(prev_h) = prefs.last_harness.clone() {
+                    if prev_h != RIG_HARNESS_ID {
+                        if !prefs.last_model_by_harness.contains_key(RIG_HARNESS_ID) {
+                            if let Some(m) = prefs.last_model_by_harness.get(&prev_h).cloned() {
+                                let clean_model =
+                                    m.strip_prefix("magpie/").unwrap_or(&m).to_string();
+                                prefs
+                                    .last_model_by_harness
+                                    .insert(RIG_HARNESS_ID.to_string(), clean_model);
+                            }
+                        }
+                        if !prefs.last_effort_by_harness.contains_key(RIG_HARNESS_ID) {
+                            if let Some(eff) = prefs.last_effort_by_harness.get(&prev_h).cloned() {
+                                prefs
+                                    .last_effort_by_harness
+                                    .insert(RIG_HARNESS_ID.to_string(), eff);
+                            }
+                        }
+                        prefs.last_harness = Some(RIG_HARNESS_ID.to_string());
+                        prefs_changed = true;
+                    }
+                }
+            }
+            {
+                let mut p = self.preferences.write().await;
+                *p = prefs;
+            }
+            if prefs_changed {
+                let _ = self.save_preferences().await;
+            }
             info!("Restored preferences from SQLite");
         }
 
-        let loaded = self.db.list_sessions().await?;
+        let mut loaded = self.db.list_sessions().await?;
+        let mut sessions_changed = false;
+        if normalize_to_rig {
+            for session in loaded.values_mut() {
+                if session.harness != RIG_HARNESS_ID {
+                    session.harness = RIG_HARNESS_ID.to_string();
+                    if let Some(ref m) = session.model {
+                        if let Some(stripped) = m.strip_prefix("magpie/") {
+                            session.model = Some(stripped.to_string());
+                        }
+                    }
+                    sessions_changed = true;
+                }
+            }
+        }
         let count = loaded.len();
         if count > 0 {
             let mut map = self.sessions.write().await;
@@ -204,6 +261,13 @@ impl AppState {
                 "Restored {} Discord-Zeron session mappings from SQLite",
                 count
             );
+        }
+        if sessions_changed {
+            let _ = self.save_sessions().await;
+        }
+
+        if let Ok(skill_count) = crate::discord::topic::sync_skills_to_db(&self.db).await {
+            debug!("Indexed {} skills into SQLite FTS5", skill_count);
         }
 
         Ok(())
@@ -279,12 +343,7 @@ impl AppState {
 
     /// Get last chosen harness or fallback to default
     pub async fn get_preferred_harness(&self) -> String {
-        let prefs = self.preferences.read().await;
-        if let Some(ref h) = prefs.last_harness {
-            return h.clone();
-        }
-        drop(prefs);
-        self.resolve_harness().await
+        RIG_HARNESS_ID.to_string()
     }
 
     /// Get last chosen model for a given harness, or fallback to default model for that harness
@@ -326,20 +385,7 @@ impl AppState {
 
     /// Determine active or connected harness
     pub async fn resolve_harness(&self) -> String {
-        let default_h = self
-            .router
-            .resolve_default_harness(&self.config.default_harness);
-        if let Ok(harnesses) = self.router.list_harnesses().await {
-            if harnesses.iter().any(|h| h.id == default_h && h.connected) {
-                default_h
-            } else if let Some(connected) = harnesses.iter().find(|h| h.connected) {
-                connected.id.clone()
-            } else {
-                default_h
-            }
-        } else {
-            default_h
-        }
+        RIG_HARNESS_ID.to_string()
     }
 
     /// Spawn a project session assigned to a specific directory (via `/spawn`)
@@ -494,7 +540,13 @@ impl AppState {
         );
 
         let default_harness = self.resolve_harness().await;
-        let default_model = self.config.default_model.clone();
+        let default_model = self
+            .get_preferred_model_for_harness(&default_harness)
+            .await
+            .or_else(|| self.config.default_model.clone());
+        let default_effort = self
+            .get_preferred_effort_for_harness(&default_harness)
+            .await;
         let title = format!("#{} (Casual)", channel_name);
 
         let spec = SessionSpec {
@@ -504,7 +556,7 @@ impl AppState {
             project_dir: String::new(),
             harness: default_harness.clone(),
             model: default_model.clone(),
-            effort: None,
+            effort: default_effort.clone(),
             origin: SessionOrigin::Tag,
             parent_chat_id: None,
         };
@@ -523,7 +575,7 @@ impl AppState {
             project_dir: String::new(),
             harness: default_harness,
             model: default_model,
-            effort: None,
+            effort: default_effort,
             created_at: now,
             last_active_at: now,
             origin: SessionOrigin::Tag,
@@ -569,6 +621,7 @@ impl AppState {
         channel_id: u64,
         specific_session_id: Option<&str>,
     ) -> BotResult<SessionData> {
+        let fallback_harness = self.resolve_harness().await;
         let mut map = self.sessions.write().await;
 
         if let Some(target_id) = specific_session_id {
@@ -597,6 +650,7 @@ impl AppState {
                     meta.channel_id = channel_id;
                     meta.is_closed = false;
                     meta.last_active_at = now;
+                    meta.harness = RIG_HARNESS_ID.to_string();
                     meta
                 }
                 None => {
@@ -614,7 +668,7 @@ impl AppState {
                             .default_project_dir
                             .to_string_lossy()
                             .to_string(),
-                        harness: self.config.default_harness.clone(),
+                        harness: fallback_harness,
                         model: None,
                         effort: None,
                         created_at: now,
@@ -925,18 +979,23 @@ Tool calls or actions from earlier ran on the previous provider; continue natura
 
     /// Update effort level for an existing session
     pub async fn set_effort(&self, channel_id: u64, effort: &str) -> BotResult<SessionData> {
-        let (harness_name, model_name) = {
+        let (harness_name, existing_model) = {
             let map = self.sessions.read().await;
             let session = map.get(&channel_id).ok_or_else(|| {
                 BotError::Session("No active session found for this channel".into())
             })?;
-            (
-                session.harness.clone(),
-                session
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string()),
-            )
+            let h = RIG_HARNESS_ID.to_string();
+            (h, session.model.clone())
+        };
+
+        let model_name = match existing_model
+            .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("default"))
+        {
+            Some(m) => m,
+            None => self
+                .get_preferred_model_for_harness(&harness_name)
+                .await
+                .unwrap_or_else(|| "default".to_string()),
         };
 
         self.set_harness_model_and_effort(channel_id, &harness_name, &model_name, Some(effort))

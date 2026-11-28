@@ -40,14 +40,14 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                  - **Session ID:** `{}`\n\
                  - **Kind:** `{}`\n\
                  - **Directory:** `{}`\n\
-                 - **Harness:** `{}`\n\
                  - **Active Model:** `{}`\n\
+                 - **Effort:** `{}`\n\
                  Monitoring has resumed for this channel.",
                 session.chat_id,
                 session.kind,
                 session.project_dir,
-                session.harness,
-                session.model.as_deref().unwrap_or("harness default")
+                session.model.as_deref().unwrap_or("default"),
+                session.effort.as_deref().unwrap_or("default")
             ));
             command.edit_response(&ctx.http, edit).await?;
         }

@@ -6,23 +6,25 @@ use serenity::all::{
     EditInteractionResponse,
 };
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars >= 3 {
+        let head: String = s.chars().take(max_chars - 3).collect();
+        format!("{}...", head)
+    } else {
+        truncated
+    }
+}
+
 pub fn register() -> CreateCommand {
     CreateCommand::new("model")
-        .description("Change the harness, model or the effort level")
-        .add_option(
-            CreateCommandOption::new(
-                CommandOptionType::String,
-                "harness",
-                "Choose your harness (optional)",
-            )
-            .required(false)
-            .set_autocomplete(true),
-        )
+        .description("Change the active model or effort level")
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::String,
                 "model",
-                "Models in the selected harness (optional)",
+                "Choose a model (optional)",
             )
             .required(false)
             .set_autocomplete(true),
@@ -42,33 +44,31 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     // Immediately defer ephemeral response
     command.defer_ephemeral(&ctx.http).await?;
 
-    let harness_option = command
-        .data
-        .options
-        .iter()
-        .find(|opt| opt.name == "harness")
-        .and_then(|opt| opt.value.as_str());
-
     let model_option = command
         .data
         .options
         .iter()
         .find(|opt| opt.name == "model")
-        .and_then(|opt| opt.value.as_str());
+        .and_then(|opt| opt.value.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let effort_option = command
         .data
         .options
         .iter()
         .find(|opt| opt.name == "effort")
-        .and_then(|opt| opt.value.as_str());
+        .and_then(|opt| opt.value.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let channel_id = command.channel_id.get();
 
     // Verify session exists and is active (sessions should only be created via /spawn or @tag)
-    let existing = state.get_session(channel_id).await;
-    match existing {
-        Some(s) if !s.is_closed => {}
+    let existing_session = match state.get_session(channel_id).await {
+        Some(s) if !s.is_closed => s,
         _ => {
             let edit = EditInteractionResponse::new().content(
                 "❌ No active Zeron session found for this channel.\n\
@@ -79,25 +79,50 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         }
     };
 
-    // If harness is not provided, shift to the previously chosen harness configuration
-    let harness_name = match harness_option {
-        Some(h) if !h.trim().is_empty() => h.trim().to_string(),
-        _ => state.get_preferred_harness().await,
+    let harness_name = state.get_preferred_harness().await;
+
+    let resolved_model = match model_option.clone() {
+        Some(m) => Some(m),
+        None => {
+            let session_model = if existing_session.harness == harness_name {
+                existing_session
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            match session_model {
+                Some(m) => Some(m),
+                None => state.get_preferred_model_for_harness(&harness_name).await,
+            }
+        }
     };
 
-    // If model is not chosen, fallback to last chosen for this harness, or default for this harness
-    let resolved_model = match model_option {
-        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
-        _ => state
-            .get_preferred_model_for_harness(&harness_name)
-            .await
-            .unwrap_or_else(|| "default".to_string()),
+    let Some(resolved_model) = resolved_model else {
+        let edit = EditInteractionResponse::new().content(
+            "❌ No models are available from Magpie right now. Verify Magpie gateway is running.",
+        );
+        command.edit_response(&ctx.http, edit).await?;
+        return Ok(());
     };
 
-    // If effort is not chosen, fallback to last chosen for this harness
     let resolved_effort = match effort_option {
-        Some(e) if !e.trim().is_empty() => Some(e.trim().to_string()),
-        _ => state.get_preferred_effort_for_harness(&harness_name).await,
+        Some(e) => Some(e),
+        None => {
+            let session_effort =
+                if model_option.is_none() && existing_session.harness == harness_name {
+                    existing_session.effort.clone()
+                } else {
+                    None
+                };
+            match session_effort {
+                Some(e) => Some(e),
+                None => state.get_preferred_effort_for_harness(&harness_name).await,
+            }
+        }
     };
 
     state
@@ -109,14 +134,11 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         )
         .await?;
 
-    // Update channel topic to reflect newly selected <harness>/<model>.<effort>
+    // Update channel topic to reflect newly selected <model>.<effort>
     let _ = crate::discord::topic::update_channel_topic(ctx, channel_id, state).await;
 
-    // Requirement 1: on model change, don't send the "🤖 Model Updated" message. Only update the topic.
-    // Acknowledge interaction silently (ephemeral)
     let edit = EditInteractionResponse::new().content(format!(
-        "-# Model changed to `{}/{}.{}`",
-        harness_name,
+        "-# Model changed to `{}.{}`",
         resolved_model,
         resolved_effort.as_deref().unwrap_or("default")
     ));
@@ -131,21 +153,22 @@ pub async fn autocomplete(
     state: &AppState,
 ) -> BotResult<()> {
     // Determine which field is currently focused by the user
-    let focused_option =
-        autocomplete
-            .data
-            .options
-            .iter()
-            .find(|opt| matches!(&opt.value, CommandDataOptionValue::Autocomplete { .. }))
-            .or_else(|| {
-                autocomplete.data.options.iter().find(|opt| {
-                    opt.name == "effort" || opt.name == "model" || opt.name == "harness"
-                })
-            });
+    let focused_option = autocomplete
+        .data
+        .options
+        .iter()
+        .find(|opt| matches!(&opt.value, CommandDataOptionValue::Autocomplete { .. }))
+        .or_else(|| {
+            autocomplete
+                .data
+                .options
+                .iter()
+                .find(|opt| opt.name == "effort" || opt.name == "model")
+        });
 
     let focused_name = focused_option
         .map(|opt| opt.name.as_str())
-        .unwrap_or("harness");
+        .unwrap_or("model");
 
     let current_input = match focused_option {
         Some(opt) => match &opt.value {
@@ -156,90 +179,20 @@ pub async fn autocomplete(
         None => String::new(),
     };
 
+    let channel_id = autocomplete.channel_id.get();
+    let session = state.get_session(channel_id).await;
+    let harness = state.get_preferred_harness().await;
+
     let mut choices: Vec<AutocompleteChoice> = Vec::new();
 
-    if focused_name == "harness" {
-        // Query available harnesses from Zeron
-        let pref_harness = {
-            let prefs = state.preferences.read().await;
-            prefs.last_harness.clone()
-        };
-
-        if let Ok(harnesses) = state.router.list_harnesses().await {
-            let mut top_choices = Vec::new();
-            let mut other_choices = Vec::new();
-
-            for h in harnesses {
-                // Rule 1: Exclude internal mock testing fixture
-                if h.id == "mock" {
-                    continue;
-                }
-
-                // Rule 2: DO NOT show the harness at all if not installed
-                if !h.installed {
-                    continue;
-                }
-
-                // Rule 3: If not signed in, show "(not signed in)"
-                // Rule 4: Just the harness name if all status true
-                let is_signed_in = h.signed_in.unwrap_or(false);
-                let display_name = if !is_signed_in {
-                    format!("{} (not signed in)", h.name)
-                } else {
-                    h.name.clone()
-                };
-
-                if current_input.is_empty()
-                    || h.id.to_lowercase().contains(&current_input)
-                    || h.name.to_lowercase().contains(&current_input)
-                    || display_name.to_lowercase().contains(&current_input)
-                {
-                    let is_top = pref_harness.as_deref() == Some(&h.id);
-                    let choice = AutocompleteChoice::new(display_name, h.id);
-                    if is_top {
-                        top_choices.push(choice);
-                    } else {
-                        other_choices.push(choice);
-                    }
-                }
-            }
-
-            choices.extend(top_choices);
-            choices.extend(other_choices);
-        }
-    } else if focused_name == "model" {
-        // "model" field autocomplete: list models in the chosen harness
-        let selected_harness = autocomplete
-            .data
-            .options
-            .iter()
-            .find(|opt| opt.name == "harness")
-            .and_then(|opt| match &opt.value {
-                CommandDataOptionValue::String(s) if !s.trim().is_empty() => {
-                    Some(s.trim().to_string())
-                }
-                _ => None,
-            });
-
-        let channel_id = autocomplete.channel_id.get();
-        let session = state.get_session(channel_id).await;
-
-        let harness = match selected_harness {
-            Some(h) => h,
-            None => {
-                let prefs = state.preferences.read().await;
-                prefs.last_harness.clone().unwrap_or_else(|| {
-                    session
-                        .as_ref()
-                        .map(|s| s.harness.clone())
-                        .unwrap_or_else(|| state.config.default_harness.clone())
-                })
-            }
-        };
-
+    if focused_name == "model" {
         let pref_model = {
             let prefs = state.preferences.read().await;
-            prefs.last_model_by_harness.get(&harness).cloned()
+            prefs
+                .last_model_by_harness
+                .get(&harness)
+                .cloned()
+                .or_else(|| session.as_ref().and_then(|s| s.model.clone()))
         };
 
         if let Ok(models) = state.router.list_models(&harness).await {
@@ -247,11 +200,24 @@ pub async fn autocomplete(
             let mut other_choices = Vec::new();
 
             for m in models {
-                let label = m.label.unwrap_or_else(|| m.id.clone());
-                let display_name = format!("{} ({})", label, harness);
+                if m.id.len() > 100 {
+                    continue;
+                }
+                let raw_display = match m.label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(label) if label != m.id => format!("{} — {}", label, m.id),
+                    _ => m.id.clone(),
+                };
+                let display_name = truncate_chars(&raw_display, 100);
+                let desc_matches = m
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(&current_input));
+
                 if current_input.is_empty()
                     || m.id.to_lowercase().contains(&current_input)
                     || display_name.to_lowercase().contains(&current_input)
+                    || desc_matches
                 {
                     let is_top = pref_model.as_deref() == Some(&m.id);
                     let choice = AutocompleteChoice::new(display_name, m.id);
@@ -267,19 +233,6 @@ pub async fn autocomplete(
             choices.extend(other_choices);
         }
     } else if focused_name == "effort" {
-        // "effort" field autocomplete: dynamically fetch possible levels for harness / model
-        let selected_harness = autocomplete
-            .data
-            .options
-            .iter()
-            .find(|opt| opt.name == "harness")
-            .and_then(|opt| match &opt.value {
-                CommandDataOptionValue::String(s) if !s.trim().is_empty() => {
-                    Some(s.trim().to_string())
-                }
-                _ => None,
-            });
-
         let selected_model = autocomplete
             .data
             .options
@@ -290,54 +243,31 @@ pub async fn autocomplete(
                     Some(s.trim().to_string())
                 }
                 _ => None,
-            });
-
-        let channel_id = autocomplete.channel_id.get();
-        let session = state.get_session(channel_id).await;
-
-        let harness = match selected_harness {
-            Some(h) => h,
-            None => {
-                let prefs = state.preferences.read().await;
-                prefs.last_harness.clone().unwrap_or_else(|| {
-                    session
-                        .as_ref()
-                        .map(|s| s.harness.clone())
-                        .unwrap_or_else(|| state.config.default_harness.clone())
-                })
-            }
-        };
+            })
+            .or_else(|| session.as_ref().and_then(|s| s.model.clone()));
 
         let pref_effort = {
             let prefs = state.preferences.read().await;
-            prefs.last_effort_by_harness.get(&harness).cloned()
+            prefs
+                .last_effort_by_harness
+                .get(&harness)
+                .cloned()
+                .or_else(|| session.as_ref().and_then(|s| s.effort.clone()))
         };
 
         let mut levels: Vec<String> = Vec::new();
 
-        // 1. Try to fetch model-specific reasoning levels from list_models
         if let Ok(models) = state.router.list_models(&harness).await {
-            if let Some(target_model) = selected_model {
+            if let Some(target_model) = selected_model.as_deref() {
                 if let Some(m) = models.iter().find(|m| m.id == target_model) {
                     levels = m.reasoning_levels.clone();
                 }
             }
             if levels.is_empty() && !models.is_empty() {
-                // fallback to first model's levels if model not yet selected
                 levels = models[0].reasoning_levels.clone();
             }
         }
 
-        // 2. If still empty, check harness reasoning levels from list_harnesses
-        if levels.is_empty() {
-            if let Ok(harnesses) = state.router.list_harnesses().await {
-                if let Some(h) = harnesses.iter().find(|h| h.id == harness) {
-                    levels = h.reasoning_levels.clone();
-                }
-            }
-        }
-
-        // 3. Fallback standard levels if harness reports none
         if levels.is_empty() {
             levels = vec![
                 "low".to_string(),
@@ -381,11 +311,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_model_command_all_options_optional() {
+    fn test_model_command_all_options_optional_and_no_harness() {
         let cmd = register();
         let json = serde_json::to_value(&cmd).unwrap();
         let options = json.get("options").and_then(|o| o.as_array()).unwrap();
-        assert_eq!(options.len(), 3);
+        let names: Vec<&str> = options
+            .iter()
+            .filter_map(|o| o.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(names, vec!["model", "effort"]);
 
         for opt in options {
             let required = opt
@@ -398,5 +332,15 @@ mod tests {
                 opt.get("name").and_then(|n| n.as_str()).unwrap_or("")
             );
         }
+    }
+
+    #[test]
+    fn test_truncate_chars_respects_limit() {
+        let short = "Gemini 3.8 Flash";
+        assert_eq!(truncate_chars(short, 100), short);
+        let long = "a".repeat(120);
+        let out = truncate_chars(&long, 100);
+        assert_eq!(out.chars().count(), 100);
+        assert!(out.ends_with("..."));
     }
 }

@@ -16,17 +16,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     let content = match session {
         Some(s) => {
             let backend = state.router.backend_for_session(&s);
-            let live_status = if backend.backend_id() == "rig" {
-                "native (rig)".to_string()
-            } else {
-                state
-                    .zeron
-                    .get_chat(&s.chat_id)
-                    .await
-                    .ok()
-                    .and_then(|c| c.status)
-                    .unwrap_or_else(|| "idle".to_string())
-            };
+            let live_status = format!("native ({})", backend.backend_id());
 
             let parent_info = if let Some(ref parent_id) = s.parent_chat_id {
                 format!("\n- **Parent Chat:** `{}` (Branch / Side Chat)", parent_id)
@@ -58,8 +48,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                  - **Monitoring:** {}\n\
                  - **Kind:** `{}`{}\n\
                  - **Live Status:** `{}`\n\
-                 - **Harness:** `{}`\n\
                  - **Active Model:** `{}`\n\
+                 - **Effort:** `{}`\n\
                  - **Project Directory:** `{}`\n\
                  - **Decision Model:** {}",
                 s.chat_id,
@@ -68,8 +58,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                 s.kind,
                 parent_info,
                 live_status,
-                s.harness,
-                s.model.as_deref().unwrap_or("harness default"),
+                s.model.as_deref().unwrap_or("default"),
+                s.effort.as_deref().unwrap_or("default"),
                 if s.project_dir.is_empty() { "No directory" } else { &s.project_dir },
                 decision_model_desc,
             )

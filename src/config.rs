@@ -6,7 +6,6 @@ pub struct Config {
     pub discord_token: String,
     pub application_id: Option<u64>,
     pub guild_id: Option<u64>,
-    pub zeron_path: PathBuf,
     pub default_harness: String,
     pub default_model: Option<String>,
     pub default_project_dir: PathBuf,
@@ -34,7 +33,6 @@ pub struct Config {
     pub ocr_provider: String,
     pub ocr_model: String,
     pub tesseract_path: String,
-    pub default_backend: String,
     pub magpie_gateway_url: String,
     pub magpie_gateway_key: Option<String>,
     pub sqlite_db_path: PathBuf,
@@ -52,8 +50,7 @@ impl Default for Config {
             discord_token: String::new(),
             application_id: None,
             guild_id: None,
-            zeron_path: PathBuf::from("zeron"),
-            default_harness: "codex".to_string(),
+            default_harness: "rig".to_string(),
             default_model: None,
             default_project_dir: PathBuf::from("."),
             auto_create_sessions: true,
@@ -80,7 +77,6 @@ impl Default for Config {
             ocr_provider: "cloudflare".to_string(),
             ocr_model: "@cf/llava-hf/llava-1.5-7b-hf".to_string(),
             tesseract_path: "tesseract".to_string(),
-            default_backend: "auto".to_string(),
             magpie_gateway_url: "http://127.0.0.1:3425/v1".to_string(),
             magpie_gateway_key: None,
             sqlite_db_path: PathBuf::from("./zeron.db"),
@@ -119,19 +115,8 @@ impl Config {
             .ok()
             .and_then(|s| s.parse::<u64>().ok());
 
-        let zeron_path = std::env::var("ZERON_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                let default_mac = PathBuf::from("/Applications/Zeron.app/Contents/MacOS/zeron");
-                if default_mac.exists() {
-                    default_mac
-                } else {
-                    PathBuf::from("zeron")
-                }
-            });
-
         let default_harness =
-            std::env::var("DEFAULT_HARNESS").unwrap_or_else(|_| "codex".to_string());
+            std::env::var("DEFAULT_HARNESS").unwrap_or_else(|_| "rig".to_string());
 
         let default_model = std::env::var("DEFAULT_MODEL").ok();
 
@@ -222,9 +207,6 @@ impl Config {
         let tesseract_path =
             std::env::var("TESSERACT_PATH").unwrap_or_else(|_| "tesseract".to_string());
 
-        let default_backend =
-            non_empty_env("DEFAULT_BACKEND").unwrap_or_else(|| "auto".to_string());
-
         let magpie_gateway_url = non_empty_env("MAGPIE_GATEWAY_URL")
             .map(|u| normalize_magpie_gateway_url(&u))
             .or_else(|| non_empty_env("MAGPIE_ADDR").map(|a| normalize_magpie_gateway_url(&a)))
@@ -263,7 +245,6 @@ impl Config {
             discord_token,
             application_id,
             guild_id,
-            zeron_path,
             default_harness,
             default_model,
             default_project_dir,
@@ -291,7 +272,6 @@ impl Config {
             ocr_provider,
             ocr_model,
             tesseract_path,
-            default_backend,
             magpie_gateway_url,
             magpie_gateway_key,
             sqlite_db_path,
@@ -486,7 +466,6 @@ mod tests {
         }
 
         let cfg = Config::from_env_no_dotenv().expect("v2 defaults should parse");
-        assert_eq!(cfg.default_backend, "auto");
         assert!(cfg.magpie_gateway_url.ends_with("/v1"));
         assert_eq!(cfg.magpie_gateway_key, None);
         assert_eq!(cfg.sqlite_db_path, PathBuf::from("./zeron.db"));
@@ -498,7 +477,6 @@ mod tests {
         assert_eq!(cfg.github_token, None);
         assert_eq!(cfg.github_repo, None);
 
-        std::env::set_var("DEFAULT_BACKEND", "rig");
         std::env::set_var("MAGPIE_GATEWAY_URL", "http://127.0.0.1:4444");
         std::env::set_var("MAGPIE_GATEWAY_KEY", "magpie-key-123");
         std::env::set_var("SQLITE_DB_PATH", "/tmp/custom-zeron.db");
@@ -510,7 +488,6 @@ mod tests {
         std::env::set_var("GITHUB_REPO", "suwupnil/zeron-dc-bot");
 
         let overridden = Config::from_env_no_dotenv().expect("v2 overrides should parse");
-        assert_eq!(overridden.default_backend, "rig");
         assert_eq!(overridden.magpie_gateway_url, "http://127.0.0.1:4444/v1");
         assert_eq!(
             overridden.magpie_gateway_key.as_deref(),
@@ -549,7 +526,7 @@ mod tests {
     #[test]
     fn test_config_default_and_discovery_helpers() {
         let def = Config::default();
-        assert_eq!(def.default_backend, "auto");
+        assert_eq!(def.default_harness, "rig");
         assert_eq!(def.magpie_gateway_url, "http://127.0.0.1:3425/v1");
         assert_eq!(def.sqlite_db_path, PathBuf::from("./zeron.db"));
         assert_eq!(def.internal_http_bind, "127.0.0.1:7690");

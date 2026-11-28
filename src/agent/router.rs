@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -12,48 +11,24 @@ use crate::state::SessionData;
 
 pub const RIG_HARNESS_ID: &str = "rig";
 
-/// Dispatches agent operations between the native `RigNativeBackend` (`"rig"`)
-/// and the legacy `ZeronMcpBackend` (`"zeron"`).
+/// Dispatches all agent operations to the native `RigNativeBackend` (`"rig"`).
 #[derive(Clone)]
 pub struct BackendRouter {
-    rig: Option<Arc<dyn AgentBackend>>,
-    zeron: Arc<dyn AgentBackend>,
-    default_backend: String,
+    rig: Arc<dyn AgentBackend>,
 }
 
 impl BackendRouter {
-    pub fn new(
-        rig: Option<Arc<dyn AgentBackend>>,
-        zeron: Arc<dyn AgentBackend>,
-        default_backend: impl Into<String>,
-    ) -> Self {
-        Self {
-            rig,
-            zeron,
-            default_backend: default_backend.into().trim().to_ascii_lowercase(),
-        }
+    pub fn new(rig: Arc<dyn AgentBackend>) -> Self {
+        Self { rig }
     }
 
-    pub fn rig(&self) -> Option<&Arc<dyn AgentBackend>> {
-        self.rig.as_ref()
-    }
-
-    pub fn zeron(&self) -> &Arc<dyn AgentBackend> {
-        &self.zeron
-    }
-
-    pub fn default_backend(&self) -> &str {
-        &self.default_backend
+    pub fn rig(&self) -> &Arc<dyn AgentBackend> {
+        &self.rig
     }
 
     /// Resolve the backend responsible for a given harness ID.
-    pub fn backend_for_harness(&self, harness: &str) -> Arc<dyn AgentBackend> {
-        if harness.trim().eq_ignore_ascii_case(RIG_HARNESS_ID) {
-            if let Some(ref rig) = self.rig {
-                return Arc::clone(rig);
-            }
-        }
-        Arc::clone(&self.zeron)
+    pub fn backend_for_harness(&self, _harness: &str) -> Arc<dyn AgentBackend> {
+        Arc::clone(&self.rig)
     }
 
     /// Resolve the backend responsible for an existing `SessionData`.
@@ -61,56 +36,17 @@ impl BackendRouter {
         self.backend_for_harness(&session.harness)
     }
 
-    /// Choose the effective harness ID for a new session based on `DEFAULT_BACKEND`
-    /// and any explicit user choice.
-    pub fn resolve_default_harness(&self, configured_default_harness: &str) -> String {
-        match self.default_backend.as_str() {
-            "rig" if self.rig.is_some() => RIG_HARNESS_ID.to_string(),
-            "zeron" => configured_default_harness.to_string(),
-            _ => {
-                if self.rig.is_some()
-                    && configured_default_harness.eq_ignore_ascii_case(RIG_HARNESS_ID)
-                {
-                    RIG_HARNESS_ID.to_string()
-                } else {
-                    configured_default_harness.to_string()
-                }
-            }
-        }
+    /// Choose the effective harness ID for a new session.
+    pub fn resolve_default_harness(&self, _configured_default_harness: &str) -> String {
+        RIG_HARNESS_ID.to_string()
     }
 
-    /// Merge harnesses from `RigNativeBackend` and `ZeronMcpBackend` for `/spawn` & `/model`.
+    /// List harnesses exposed by `RigNativeBackend`.
     pub async fn list_harnesses(&self) -> BotResult<Vec<HarnessInfo>> {
-        let mut merged = Vec::new();
-        let mut seen = HashSet::new();
-
-        if let Some(ref rig) = self.rig {
-            if let Ok(list) = rig.list_harnesses().await {
-                for h in list {
-                    if seen.insert(h.id.clone()) {
-                        merged.push(h);
-                    }
-                }
-            }
-        }
-
-        match self.zeron.list_harnesses().await {
-            Ok(list) => {
-                for h in list {
-                    if seen.insert(h.id.clone()) {
-                        merged.push(h);
-                    }
-                }
-            }
-            Err(e) if merged.is_empty() => return Err(e),
-            Err(_) => {}
-        }
-
-        Ok(merged)
+        self.rig.list_harnesses().await
     }
 
-    /// List models for the given harness, routing `"rig"` to Magpie `/v1/models`
-    /// and all other harnesses to `ZeronMcpBackend`.
+    /// List models for the given harness via `RigNativeBackend` (Magpie `/v1/models`).
     pub async fn list_models(&self, harness: &str) -> BotResult<Vec<ModelInfo>> {
         self.backend_for_harness(harness).list_models(harness).await
     }
@@ -254,44 +190,24 @@ mod tests {
                 ..Default::default()
             }],
         });
-        let zeron = Arc::new(StubBackend {
-            id: "zeron",
-            harnesses: vec![HarnessInfo {
-                id: "codex".to_string(),
-                name: "Codex".to_string(),
-                installed: true,
-                available: true,
-                connected: true,
-                signed_in: Some(true),
-                ..Default::default()
-            }],
-            models: vec![ModelInfo {
-                id: "gpt-5.2-codex".to_string(),
-                label: Some("GPT-5.2 Codex".to_string()),
-                ..Default::default()
-            }],
-        });
-        BackendRouter::new(Some(rig), zeron, "auto")
+        BackendRouter::new(rig)
     }
 
     #[tokio::test]
-    async fn test_router_merges_harnesses_and_routes_models() {
+    async fn test_router_lists_harnesses_and_models() {
         let router = make_router();
         let harnesses = router.list_harnesses().await.unwrap();
         let ids: Vec<&str> = harnesses.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids, vec!["rig", "codex"]);
+        assert_eq!(ids, vec!["rig"]);
 
         let rig_models = router.list_models("rig").await.unwrap();
         assert_eq!(rig_models[0].id, "magpie-sonnet");
-
-        let codex_models = router.list_models("codex").await.unwrap();
-        assert_eq!(codex_models[0].id, "gpt-5.2-codex");
     }
 
     #[tokio::test]
-    async fn test_router_dispatches_turns_by_session_harness() {
+    async fn test_router_dispatches_turns_to_rig() {
         let router = make_router();
-        let mut session = SessionData {
+        let session = SessionData {
             chat_id: "c1".to_string(),
             kind: "chat".to_string(),
             parent_chat_id: None,
@@ -313,10 +229,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let rig_out = router.send_turn(&session, "hi", tx).await.unwrap();
         assert_eq!(rig_out.reply, "reply-from-rig");
+    }
 
-        session.harness = "codex".to_string();
-        let (tx2, _rx2) = mpsc::channel(8);
-        let zeron_out = router.send_turn(&session, "hi", tx2).await.unwrap();
-        assert_eq!(zeron_out.reply, "reply-from-zeron");
+    #[test]
+    fn test_resolve_default_harness_returns_rig() {
+        let router = make_router();
+        assert_eq!(router.resolve_default_harness("codex"), "rig");
     }
 }

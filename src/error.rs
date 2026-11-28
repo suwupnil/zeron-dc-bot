@@ -5,12 +5,6 @@ pub enum BotError {
     #[error("Configuration error: {0}")]
     Config(String),
 
-    #[error("Zeron MCP error: {0}")]
-    ZeronMcp(String),
-
-    #[error("Zeron process failed: {0}")]
-    ZeronProcess(String),
-
     #[error("Discord Serenity error: {0}")]
     Discord(Box<serenity::Error>),
 

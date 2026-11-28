@@ -5,7 +5,7 @@
 [![Discord: serenity-rs](https://img.shields.io/badge/serenity--rs-0.12-5865F2.svg)](https://github.com/serenity-rs/serenity)
 [![MCP: JSON--RPC](https://img.shields.io/badge/protocol-MCP%20JSON--RPC-blueviolet.svg)](https://modelcontextprotocol.io)
 
-**zeron-dc-bot** is a Discord bridge bot and native Rust AI OS layer built using [`serenity-rs`](https://github.com/serenity-rs/serenity), [`rig-core`](https://github.com/0xPlaygrounds/rig), [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), [`axum`](https://github.com/tokio-rs/axum), and [`rusqlite`](https://github.com/rusqlite/rusqlite). It links Discord text channels and threads directly with either the native Rust `RigNativeBackend` (over Magpie `/v1`) or local [Zeron](https://zeron.sh) AI coding agent sessions (`ZeronMcpBackend`).
+**zeron-dc-bot** is a Discord bridge bot and native Rust AI OS layer built using [`serenity-rs`](https://github.com/serenity-rs/serenity), [`rig-core`](https://github.com/0xPlaygrounds/rig), [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), [`axum`](https://github.com/tokio-rs/axum), and [`rusqlite`](https://github.com/rusqlite/rusqlite). It links Discord text channels and threads directly with the native Rust `RigNativeBackend` over Magpie `/v1`.
 
 ---
 
@@ -65,9 +65,9 @@ All state is persisted in SQLite WAL mode (`SQLITE_DB_PATH`, default `./zeron.db
 
 | Command | Description | Autocomplete / Features |
 |---|---|---|
-| `/spawn <directory> [harness] [model] [effort]` | Initialize a project-bound Zeron session bound to a directory | Path validation, autocompletes harnesses, models, and reasoning effort levels. |
-| `/model [harness] [model] [effort]` | Switch AI harness, model, or reasoning effort | Live autocomplete from Zeron daemon; preserves prior conversation memory. |
-| `/effort <level>` | Adjust reasoning effort for active harness/model | Autocompletes supported levels (`low`, `medium`, `high`, etc.). |
+| `/spawn <directory> [model] [effort]` | Initialize a project-bound session bound to a directory | Path validation, autocompletes up to 25 matching Magpie models and reasoning effort levels. |
+| `/model [model] [effort]` | Switch active Magpie model or reasoning effort | Live autocomplete across Magpie `/v1/models` (max 25 choices); preserves prior conversation memory. |
+| `/effort <level>` | Adjust reasoning effort for active model | Autocompletes supported levels (`low`, `medium`, `high`, etc.). |
 | `/close` | Unlink monitoring from the channel and archive session | Cleanly tidies up previous chat state. |
 | `/resume [session_id]` | Re-activate a closed session or switch to an archived session | Validates no conflicting channel bindings. |
 | `/skills` | List detected skills across local installations | Ephemeral output of detected skills. |
@@ -170,7 +170,7 @@ curl -fsSL https://raw.githubusercontent.com/suwupnil/zeron-dc-bot/main/scripts/
 1. **GitHub Actions Prebuilt Binary:** Automatically detects your architecture (`x86_64` or `aarch64` / `arm64`) and downloads the precompiled binary built by GitHub Actions into `/usr/local/bin/zeron-dc-bot`. No Rust toolchain or build dependencies required on the VM.
 2. **Terminal Configuration Wizard:** Guides you step-by-step through setting up `.env`:
    - **Mandatory Discord Keys:** Discord Bot Token (`DISCORD_TOKEN`) and Application ID (`APPLICATION_ID`).
-   - **Zeron Settings:** Binary path (`ZERON_PATH`), default agent harness (`DEFAULT_HARNESS`), optional default model (`DEFAULT_MODEL`), and default project workspace directory (`DEFAULT_PROJECT_DIR`).
+   - **Agent Settings:** Default harness (`DEFAULT_HARNESS=rig`), optional default model (`DEFAULT_MODEL`), and default project workspace directory (`DEFAULT_PROJECT_DIR`).
    - **Cloudflare Clef Filter:** Prompts if you would like to enable Cloudflare Clef (`@cf/cloudflare/clef-flash`) for multi-user channels. If yes, it collects your Account ID and API token. If no, the bot automatically uses the built-in conversational heuristic fallback.
    - **Multimodal Media (STT & OCR):** Prompts for optional media handling configurations (Speech-to-Text with Cloudflare Whisper or OpenAI Whisper, and OCR with Cloudflare vision or Tesseract), checks for `ffmpeg`, and configures media caching.
    - **Embedded Activities (/magpie & /terminal):** Prompts for `MAGPIE_URL` and `UPDATE_SECRET` (both required to coordinate launch mode with the Cloudflare Worker).
@@ -266,7 +266,6 @@ MAGPIE_URL=https://magpie-activity.your-worker.workers.dev
 UPDATE_SECRET=your_worker_update_secret
 
 # Native Rust AI OS (v2)
-DEFAULT_BACKEND=auto
 MAGPIE_GATEWAY_URL=http://127.0.0.1:3425/v1
 SQLITE_DB_PATH=./zeron.db
 INTERNAL_HTTP_BIND=127.0.0.1:7690

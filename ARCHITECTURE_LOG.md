@@ -23,7 +23,7 @@
 - **Unified Trait (`src/agent/mod.rs`):** `AgentBackend` abstracts session creation, side-chat forking, streaming turns (`AgentEvent`), interruption, archival, and history retrieval.
 - **Native Rust Runtime (`src/agent/rig_backend.rs`):** `RigNativeBackend` uses `rig-core` / `rig-agent` (`0.47.1`) and `MagpieClient` (`src/agent/magpie.rs`) targeting Magpie's OpenAI-compatible `/v1` gateway (`MAGPIE_GATEWAY_URL`).
 - **Workspace & Memory Tools (`src/agent/tools/`):** Native `ReadFileTool`, `ListDirTool`, `GrepTool`, `WriteFileTool`, `EditFileTool`, `ShellExecTool` (gated by `ApprovalHook` + `InteractionBridge`), `MemorySearchTool`, `MemorySaveTool`, and `SkillReadTool`.
-- **Routing (`src/agent/router.rs` & `src/zeron/backend.rs`):** `BackendRouter` dispatches `"rig"` harnesses to `RigNativeBackend` and all other harnesses to `ZeronMcpBackend` (wrapping `ZeronClient`).
+- **Routing (`src/agent/router.rs`):** `BackendRouter` dispatches all sessions natively to `RigNativeBackend` over Magpie `/v1` (`zeron` / `zeron mcp` has been completely removed).
 
 ## Phase 3: Embedded `rmcp 3.12` Discord Control MCP Server
 

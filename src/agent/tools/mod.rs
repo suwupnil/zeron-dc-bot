@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use serenity::http::Http;
 use serenity::model::id::ChannelId;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::bridge::{now_epoch_ms, ApprovalDecision, ApprovalRequest, InteractionBridge};
+use crate::dashboard::DashboardEvent;
 use crate::db::DbStore;
 use crate::discord::components_v2;
 
@@ -42,6 +44,7 @@ pub struct ToolExecutionContext {
     pub http: Option<Arc<Http>>,
     pub approval_timeout: Duration,
     pub approval_hook: Option<Arc<dyn ApprovalHook>>,
+    pub dashboard_events: Option<broadcast::Sender<DashboardEvent>>,
 }
 
 impl ToolExecutionContext {
@@ -55,6 +58,7 @@ impl ToolExecutionContext {
             http: None,
             approval_timeout: Duration::from_secs(300),
             approval_hook: None,
+            dashboard_events: None,
         }
     }
 
@@ -80,6 +84,11 @@ impl ToolExecutionContext {
 
     pub fn with_approval_hook(mut self, hook: Arc<dyn ApprovalHook>) -> Self {
         self.approval_hook = Some(hook);
+        self
+    }
+
+    pub fn with_dashboard_events(mut self, tx: broadcast::Sender<DashboardEvent>) -> Self {
+        self.dashboard_events = Some(tx);
         self
     }
 }
@@ -254,6 +263,26 @@ pub async fn request_gated_approval(
         )
         .await;
 
+    if let Some(ref tx) = ctx.dashboard_events {
+        let _ = tx.send(DashboardEvent::ApprovalPending(req.clone()));
+    }
+    let payload_json = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
+    let _ = ctx
+        .db
+        .upsert_tool_approval_resolution(
+            &req.id,
+            req.channel_id,
+            req.authorized_user_id,
+            "approval",
+            &req.tool_name,
+            &payload_json,
+            "pending",
+            None,
+            req.created_at_ms,
+            None,
+        )
+        .await;
+
     if let (Some(ref http), true) = (&ctx.http, ctx.channel_id != 0) {
         let card = components_v2::build_approval_card(&req, None);
         if let Ok(msg) =
@@ -268,6 +297,32 @@ pub async fn request_gated_approval(
     let decision = bridge
         .await_approval(&req.id, rx, Some(ctx.approval_timeout))
         .await;
+
+    if matches!(decision, ApprovalDecision::TimedOut) {
+        let _ = ctx
+            .db
+            .upsert_tool_approval_resolution(
+                &req.id,
+                req.channel_id,
+                None,
+                "approval",
+                &req.tool_name,
+                &payload_json,
+                "timed_out",
+                None,
+                req.created_at_ms,
+                Some(now_epoch_ms()),
+            )
+            .await;
+        if let Some(ref tx) = ctx.dashboard_events {
+            let _ = tx.send(DashboardEvent::ApprovalResolved {
+                id: req.id.clone(),
+                approved: false,
+                resolved_by: 0,
+                reason: Some("Timed out".to_string()),
+            });
+        }
+    }
 
     if let (Some(ref http), Some(msg_id)) = (&ctx.http, req.message_id) {
         let updated_card = components_v2::build_approval_card(&req, Some(&decision));

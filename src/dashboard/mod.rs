@@ -207,7 +207,6 @@ mod tests {
     use super::*;
     use crate::bridge::ApprovalDecision;
     use crate::config::Config;
-    use crate::zeron::ZeronClient;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -223,8 +222,7 @@ mod tests {
         // DbStore is already open in AppState::new, so forgetting dir keeps SQLite path valid.
         std::mem::forget(dir);
 
-        let zeron = ZeronClient::new(&cfg.zeron_path);
-        let app_state = AppState::new(cfg, zeron);
+        let app_state = AppState::new(cfg);
         let bridge = Arc::new(InteractionBridge::default());
         let dash_state = DashboardState::new(app_state, bridge.clone());
         let app = dashboard_router(dash_state.clone());

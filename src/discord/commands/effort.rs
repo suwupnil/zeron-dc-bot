@@ -52,13 +52,12 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         }
     };
 
-    // Update topic to reflect <harness>/<model>.<effort>
+    // Update topic to reflect <model>.<effort>
     let _ = crate::discord::topic::update_channel_topic(ctx, channel_id, state).await;
 
     let edit = EditInteractionResponse::new().content(format!(
-        "Effort level set to `{}`. Topic updated to `{}/{}.{}`",
+        "Effort level set to `{}`. Topic updated to `{}.{}`",
         level_name,
-        session.harness,
         session.model.as_deref().unwrap_or("default"),
         level_name
     ));
@@ -90,9 +89,10 @@ pub async fn autocomplete(
     let channel_id = autocomplete.channel_id.get();
     let session = state.get_session(channel_id).await;
 
-    let (harness, model) = match &session {
-        Some(s) => (s.harness.clone(), s.model.clone()),
-        None => (state.config.default_harness.clone(), None),
+    let harness = state.get_preferred_harness().await;
+    let model = match session.as_ref().and_then(|s| s.model.clone()) {
+        Some(m) if !m.trim().is_empty() && !m.eq_ignore_ascii_case("default") => Some(m),
+        _ => state.get_preferred_model_for_harness(&harness).await,
     };
 
     let mut levels: Vec<String> = Vec::new();
@@ -105,14 +105,6 @@ pub async fn autocomplete(
         }
         if levels.is_empty() && !models.is_empty() {
             levels = models[0].reasoning_levels.clone();
-        }
-    }
-
-    if levels.is_empty() {
-        if let Ok(harnesses) = state.router.list_harnesses().await {
-            if let Some(h) = harnesses.iter().find(|h| h.id == harness) {
-                levels = h.reasoning_levels.clone();
-            }
         }
     }
 

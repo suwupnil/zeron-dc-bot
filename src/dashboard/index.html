@@ -310,7 +310,7 @@
           sessEl.innerHTML = data.sessions.map((s) => `
             <div class="item">
               <div><strong>${esc(s.title)}</strong> <span class="mono">(${esc(s.channel_id)})</span></div>
-              <div class="muted">${esc(s.harness)} / ${esc(s.model || "default")} · ${esc(s.project_dir)}</div>
+              <div class="muted">${esc(s.model || "default")}${s.effort ? "." + esc(s.effort) : ""} · ${esc(s.project_dir)}</div>
               <button class="btn ghost" style="margin-top:6px" onclick="selectSession('${esc(s.channel_id)}')">View Transcript</button>
             </div>
           `).join("");

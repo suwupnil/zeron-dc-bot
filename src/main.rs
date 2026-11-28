@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use zeron_dc_bot::agent::MagpieClient;
 use zeron_dc_bot::config::Config;
 use zeron_dc_bot::dashboard::{dashboard_router, DashboardEvent, DashboardState};
 use zeron_dc_bot::discord::handler::Handler;
 use zeron_dc_bot::github::sync::sync_repo_to_db;
 use zeron_dc_bot::mcp_server::mcp_router;
 use zeron_dc_bot::state::AppState;
-use zeron_dc_bot::zeron::ZeronClient;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -36,34 +36,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    info!(
-        "Connecting to local Zeron daemon at: {:?}",
-        config.zeron_path
-    );
-    let zeron_client = ZeronClient::new(&config.zeron_path);
-
     // Initialize state and load persisted sessions
-    let state = AppState::new(config.clone(), zeron_client.clone());
+    let state = AppState::new(config.clone());
     if let Err(e) = state.load_sessions().await {
         tracing::warn!("Could not load previous sessions: {}", e);
     }
 
-    // Attempt initial test connection to Zeron
-    match zeron_client.connect().await {
-        Ok(_) => {
-            info!("Connected to Zeron MCP successfully!");
-            if let Ok(harnesses) = zeron_client.list_harnesses().await {
-                let connected_names: Vec<String> = harnesses
-                    .iter()
-                    .filter(|h| h.connected)
-                    .map(|h| h.name.clone())
-                    .collect();
-                info!("Available connected harnesses: {:?}", connected_names);
-            }
+    let magpie = MagpieClient::from_config(&config);
+    match magpie.list_models().await {
+        Ok(models) => {
+            info!(
+                "Connected to Magpie gateway at {} ({} models available)",
+                magpie.base_url(),
+                models.len()
+            );
         }
         Err(e) => {
-            tracing::warn!(
-                "Initial connection to Zeron MCP daemon deferred: {}. Will reconnect upon first activity.",
+            warn!(
+                "Magpie gateway probe at {} failed (will retry on demand): {}",
+                magpie.base_url(),
                 e
             );
         }
