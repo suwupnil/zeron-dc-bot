@@ -5,6 +5,7 @@ pub mod db;
 pub mod decision;
 pub mod discord;
 pub mod error;
+pub mod mcp_server;
 pub mod media;
 pub mod state;
 pub mod zeron;
