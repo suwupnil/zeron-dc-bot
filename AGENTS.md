@@ -6,13 +6,16 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
 
 ## 1. System Mission & Overview
 
-`zeron-dc-bot` is a high-performance, asynchronous Rust bridge between **Discord** and **Zeron** (a local multi-agent execution engine). It transforms Discord channels and threads into persistent, interactive workspaces powered by local or cloud AI agent harnesses (Devin, Codex, Claude Code, OpenCode, etc.).
+`zeron-dc-bot` is a high-performance, asynchronous Rust bridge and native AI OS layer between **Discord**, **Magpie `/v1`**, and **Zeron** (a local multi-agent execution engine). It transforms Discord channels and threads into persistent, interactive workspaces powered by either the native Rust `RigNativeBackend` (`rig-core` / `rig-agent` over Magpie `/v1`) or local/cloud Zeron agent harnesses (`ZeronMcpBackend` via `zeron mcp`).
 
 ### Key Highlights
-- **Sub-process JSON-RPC 2.0 MCP Client:** Direct stdio communication with the local `zeron mcp` daemon.
+- **Dual-Backend Execution (`BackendRouter`):** Routes `"rig"` sessions to `RigNativeBackend` (native Rust `rig-core` agent loop with workspace/shell/memory tools over Magpie `/v1`) and all other harnesses (`codex`, `claude-code`, `devin`, etc.) to `ZeronMcpBackend` (`zeron mcp` stdio JSON-RPC 2.0).
+- **SQLite + FTS5 Persistence (`DbStore`):** Unified SQLite WAL database (`./zeron.db`) storing `sessions`, `messages`, `memory_entries` + `memory_fts`, `skills` + `skills_fts`, `channel_skills`, `tool_approvals`, and `github_sync_state`.
+- **Embedded `axum` Control Plane (`127.0.0.1:7690`):** Serves `/mcp` (`rmcp 3.12` Streamable HTTP Discord Control MCP protected by `MCP_AUTH_TOKEN`), `/dashboard` (zero-Node Embedded Activity SPA + `/dashboard/api/*` + `/dashboard/ws` protected by `DASHBOARD_SECRET`), and `/healthz`.
+- **Safety Rails (`InteractionBridge` + Components V2):** Thread-safe single-use `oneshot` approval and modal bridge backed by Discord `IS_COMPONENTS_V2` interactive cards (`[Approve]` / `[Deny]` and modal forms).
+- **GitHub Sync (`octocrab`):** Syncs PRs, issues, and workflow runs into SQLite and optionally provisions/updates Discord channels and forums (`sync_repo_to_discord`).
 - **Intelligent Cloudflare Decision Gateway:** Filters multi-user chatter using Cloudflare Workers AI (`@cf/cloudflare/clef-flash`) and a conversational heuristic fallback to prevent bot spam while staying active when needed.
-- **Dynamic Branching Side Chats:** Discord threads automatically fork into Zeron side chats, inheriting parent project context without polluting the primary workspace branch.
-- **Real-Time Introspection:** Autocompletes harnesses, models, and reasoning effort levels directly from live Zeron daemon status.
+- **Dynamic Branching Side Chats:** Discord threads automatically fork into side chats, inheriting parent project context without polluting the primary workspace branch.
 - **Zero-Friction Channel Topics:** Synchronizes channel topics to `<harness>/<model>.<effort>`.
 
 ---
@@ -29,36 +32,32 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
 │                                     serenity::EventHandler                                     │
 │                                  (src/discord/handler.rs)                                      │
 ├───────────────────────────────┬──────────────────────────────────┬─────────────────────────────┤
-│         Slash Commands        │          Channel Messages        │        Thread Lifecycle     │
-│   (/spawn, /model, /effort,   │  • Multimodal Attachment Triage  │  • thread_create:           │
-│    /close, /resume, /skills,  │  • Audio/STT & Image/OCR router  │    forks Zeron side chat    │
-│    /mcp, /magpie, /status,    │  • Media-aware Clef & Heuristic  │    from parent workspace    │
-│    /interrupt)                │  • Prompt assembly & local paths │                             │
+│         Slash Commands        │          Channel Messages        │    Threads & Components V2  │
+│  (/spawn, /model, /effort,    │  • Multimodal Attachment Triage  │  • thread_create:           │
+│   /close, /resume, /skills,   │  • Audio/STT & Image/OCR router  │    forks side chat          │
+│   /mcp, /magpie, /terminal,   │  • Media-aware Clef & Heuristic  │  • InteractionBridge        │
+│   /open, /memory, /status,    │  • Prompt assembly & local paths │    approval/modal oneshots  │
+│   /interrupt, /help)          │                                  │                             │
 └───────────────┬───────────────┴──────────────────┬───────────────┴──────────────┬──────────────┘
                 │                                  │                              │
                 ▼                                  ▼                              ▼
 ┌───────────────────────────────┐ ┌────────────────────────────────┐ ┌───────────────────────────┐
-│          AppState             │ │         DecisionClient         │ │        ZeronClient        │
-│       (src/state.rs)          │ │       (src/decision.rs)        │ │  (src/zeron/client.rs)    │
-├───────────────────────────────┤ ├────────────────────────────────┤ ├───────────────────────────┤
-│ • Channel-to-session map      │ │ • Cloudflare Clef-Flash AI     │ │ • stdio JSON-RPC 2.0      │
-│ • Disk persistence (JSON)     │ │ • Media-aware prompt context   │ │ • MCP tool invocation     │
-│ • Origin tracking (Spawn/Tag) │ │ • Conversational Heuristic     │ │ • Streams turns & tools   │
-└───────────────┬───────────────┘ └────────────────┬───────────────┘ └─────────────┬─────────────┘
-                │                                  │                               │
-                │                                  ▼                               │
-                │                 ┌────────────────────────────────┐               │
-                │                 │         Media Subsystem        │               │
-                │                 │       (src/media/*.rs)         │               │
-                │                 ├────────────────────────────────┤               │
-                │                 │ • Cache & size validation      │               │
-                │                 │ • ffmpeg 16kHz WAV conversion  │               │
-                │                 │ • Cloudflare/OpenAI STT        │               │
-                │                 │ • Cloudflare/Tesseract OCR     │               │
-                │                 │ • Local file path injection    │               │
-                │                 └────────────────────────────────┘               │
-                ▼                                                                  ▼
-      `./sessions.json`                                            `/your/path/.local/bin/zeron`
+│        AppState & DbStore     │ │    DecisionClient & Media      │ │       BackendRouter       │
+│  (src/state.rs, src/db/*.rs)  │ │ (src/decision.rs, src/media/)  │ │   (src/agent/router.rs)   │
+├───────────────────────────────┤ ├────────────────────────────────┤ ├─────────────┬─────────────┤
+│ • SQLite WAL + FTS5           │ │ • Cloudflare Clef-Flash AI     │ │ RigNative   │ ZeronMcp    │
+│ • sessions, messages          │ │ • ffmpeg 16kHz WAV + STT       │ │ Backend     │ Backend     │
+│ • memory_fts, skills_fts      │ │ • Cloudflare/Tesseract OCR     │ │ (Magpie /v1)│ (zeron mcp) │
+│ • tool_approvals, github_sync │ │ • Local file path injection    │ │             │             │
+└───────────────┬───────────────┘ └────────────────────────────────┘ └──────┬──────┴──────┬──────┘
+                │                                                           │             │
+                ▼                                                           ▼             ▼
+┌───────────────────────────────────────────────────────────────────┐   Magpie /v1    `zeron mcp`
+│               Embedded Axum HTTP Server (127.0.0.1:7690)          │   (rig-core)    (stdio RPC)
+│  • /mcp       -> rmcp 3.12 DiscordControlServer (MCP_AUTH_TOKEN)  │
+│  • /dashboard -> Zero-Node Activity SPA + WS (DASHBOARD_SECRET)   │
+│  • /healthz   -> Health check                                     │
+└───────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -67,24 +66,27 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
 
 | Path | Responsibility |
 | :--- | :--- |
-| [`src/main.rs`](/zeron-dc-bot/src/main.rs) | Entry point: parses environment, connects to Zeron MCP, sets gateway intents, initializes Discord client. |
-| [`src/lib.rs`](/zeron-dc-bot/src/lib.rs) | Crate root exposing `config`, `decision`, `discord`, `error`, `media`, `state`, and `zeron`. |
-| [`src/config.rs`](/zeron-dc-bot/src/config.rs) | Environment variable reader (`.env`) for Discord tokens, Cloudflare tokens, media limits, STT/OCR, paths, and defaults. |
+| [`src/main.rs`](/zeron-dc-bot/src/main.rs) | Entry point: parses env, connects `ZeronClient`, starts `InteractionBridge` reaper, background `octocrab` GitHub sync, embedded `axum` server (`/mcp`, `/dashboard`, `/healthz`), and Discord `serenity` client. |
+| [`src/lib.rs`](/zeron-dc-bot/src/lib.rs) | Crate root exposing `agent`, `bridge`, `config`, `dashboard`, `db`, `decision`, `discord`, `error`, `github`, `mcp_server`, `media`, `state`, and `zeron`. |
+| [`src/config.rs`](/zeron-dc-bot/src/config.rs) | Environment variable reader (`.env`) for Discord tokens, Cloudflare, media/STT/OCR, Magpie gateway, SQLite path, internal HTTP bind, MCP/Dashboard secrets, approval TTL, and GitHub sync. |
+| [`src/agent/`](/zeron-dc-bot/src/agent/) | `AgentBackend` trait, `MagpieClient` (`/v1`), `RigNativeBackend` (`rig-core` / `rig-agent` / `rig-rmcp`), `BackendRouter`, and native tools (`fs.rs`, `shell.rs`, `memory_tools.rs`). |
+| [`src/bridge/`](/zeron-dc-bot/src/bridge/) | `InteractionBridge` (`oneshot` approval cards & modal forms, actor authorization, TTL reaper). |
+| [`src/db/`](/zeron-dc-bot/src/db/) | `DbStore` SQLite WAL + FTS5 persistence (`schema.rs`, `sessions.rs`, `history.rs`, `memory.rs`, `skills.rs`) and legacy `./sessions.json` migration. |
+| [`src/mcp_server/`](/zeron-dc-bot/src/mcp_server/) | Embedded `rmcp 3.12` `DiscordControlServer` mounted at `/mcp` with Bearer auth (`MCP_AUTH_TOKEN`), guild/channel/Components V2/memory/skill tools, and `[GATED]` destructive actions. |
+| [`src/dashboard/`](/zeron-dc-bot/src/dashboard/) | Embedded `axum` `/dashboard` zero-Node SPA (`index.html`, `assets.rs`), Bearer-protected REST API (`api.rs`), and WebSocket event stream (`ws.rs`). |
+| [`src/github/`](/zeron-dc-bot/src/github/) | `GitHubClient` (`octocrab`) and `sync.rs` for syncing PRs, issues, and workflow runs to SQLite (`github_sync_state`) and Discord channels/forums. |
 | [`src/decision.rs`](/zeron-dc-bot/src/decision.rs) | Binary classification engine determining if the bot should intervene in multi-user chatter, enriched with media summary awareness. |
-| [`src/media/mod.rs`](/zeron-dc-bot/src/media/mod.rs) | Multimodal attachment pipeline: extraction, disk caching, size enforcement, and sticker/video classification. |
-| [`src/media/transcribe.rs`](/zeron-dc-bot/src/media/transcribe.rs) | Speech-to-text pipeline transcoding voice notes/audio via ffmpeg and querying Cloudflare Whisper or OpenAI Whisper. |
-| [`src/media/ocr.rs`](/zeron-dc-bot/src/media/ocr.rs) | Vision & OCR pipeline executing Cloudflare Workers AI vision models or local Tesseract OCR CLI. |
-| [`src/media/prompt.rs`](/zeron-dc-bot/src/media/prompt.rs) | Formats multimodal prompts injecting author prefixes, local file paths, and transcript/OCR blocks for Zeron. |
-| [`src/state.rs`](/zeron-dc-bot/src/state.rs) | Thread-safe in-memory session registry with atomic disk serialization to `./sessions.json`. |
+| [`src/media/`](/zeron-dc-bot/src/media/) | Multimodal attachment pipeline (`mod.rs`, `transcribe.rs`, `ocr.rs`, `prompt.rs`): disk cache, ffmpeg 16kHz WAV + Groq/Cloudflare/OpenAI STT, Cloudflare/Tesseract OCR, and local path prompt assembly. |
+| [`src/state.rs`](/zeron-dc-bot/src/state.rs) | Thread-safe `AppState` coordinating `DbStore`, `BackendRouter`, `InteractionBridge`, `GitHubClient`, `DecisionClient`, and `DashboardEvent` broadcast channel. |
 | [`src/error.rs`](/zeron-dc-bot/src/error.rs) | Structured error definitions (`BotError`, `BotResult`) with `thiserror`. |
-| [`src/zeron/client.rs`](/zeron-dc-bot/src/zeron/client.rs) | Asynchronous MCP client managing child stdio processes and line-delimited JSON-RPC calls. |
-| [`src/zeron/models.rs`](/zeron-dc-bot/src/zeron/models.rs) | Strongly typed serde structs matching Zeron MCP schemas (`create_chat`, `list_harnesses`, etc.). |
-| [`src/discord/handler.rs`](/zeron-dc-bot/src/discord/handler.rs) | Serenity `EventHandler` implementing slash command routing, multimodal message triage, and thread forking. |
+| [`src/zeron/`](/zeron-dc-bot/src/zeron/) | `ZeronClient` stdio JSON-RPC 2.0 MCP client (`client.rs`), schemas (`models.rs`), and `ZeronMcpBackend` adapter (`backend.rs`). |
+| [`src/discord/handler.rs`](/zeron-dc-bot/src/discord/handler.rs) | Serenity `EventHandler` implementing slash command routing, multimodal message triage, thread forking, and Components V2 button/modal callbacks. |
+| [`src/discord/components_v2.rs`](/zeron-dc-bot/src/discord/components_v2.rs) | Raw Discord Components V2 builders (`IS_COMPONENTS_V2`, `Container`, `TextDisplay`, `Separator`, `Section`, `ActionRow`, `Button`, `StringSelect`). |
 | [`src/discord/formatter.rs`](/zeron-dc-bot/src/discord/formatter.rs) | 2000-character boundary splitter preserving markdown code fences (` ``` `). |
 | [`src/discord/topic.rs`](/zeron-dc-bot/src/discord/topic.rs) | Channel topic synchronization (`<harness>/<model>.<effort>`) and recursive skill/MCP scanner. |
-| [`src/discord/commands/`](/zeron-dc-bot/src/discord/commands/) | Slash command implementations: `spawn`, `close`, `resume`, `model`, `effort`, `skills`, `mcp`, `magpie`, `terminal`, `status`, `interrupt`, `help`. |
-| [`scripts/`](/zeron-dc-bot/scripts) | Automated installation scripts for Linux/macOS VMs (`scripts/install.sh` for 1-step curl installs and interactive `.env` configuration). |
-| [`cloudflare/`](/zeron-dc-bot/cloudflare) | Cloudflare Worker reverse-proxy and VM automation scripts for Discord Embedded Activities (auto-auth, self-healing origin sync, Ed25519 verification). |
+| [`src/discord/commands/`](/zeron-dc-bot/src/discord/commands/) | Slash commands: `spawn`, `close`, `resume`, `model`, `effort`, `skills`, `mcp`, `memory`, `open`, `magpie`, `terminal`, `status`, `interrupt`, `help`. |
+| [`scripts/`](/zeron-dc-bot/scripts) | Automated installation scripts for Linux/macOS VMs (`scripts/install.sh`). |
+| [`cloudflare/`](/zeron-dc-bot/cloudflare) | Cloudflare Worker reverse-proxy for Discord Embedded Activities (`/magpie`, `/terminal`, `/open` -> `/dashboard/*`, WebSocket proxy). |
 
 ---
 
@@ -101,7 +103,7 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
    - If a session is already active, `@mention` does **not** recreate the session; it routes the message into the active conversation.
    - Casual sessions are marked `SessionOrigin::Tag` and archived in Zeron without a project directory.
 4. **Enforcement:**
-   - Any operational slash command other than `/spawn`, `/resume`, `/help`, `/magpie`, or `/terminal` is blocked if no active session is linked to the channel.
+   - Any operational slash command other than `/spawn`, `/resume`, `/help`, `/magpie`, `/terminal`, `/open`, or `/memory` is blocked if no active session is linked to the channel.
 
 ### 4.2 Multimodal Decision Model & Chatter Suppression
 - In channels with an active session, if the bot is **not** explicitly @mentioned or replied to:
@@ -196,6 +198,22 @@ Comprehensive technical architecture, operating model, and guidelines for AI age
 - Triggers Discord's native `LAUNCH_ACTIVITY` response (Type 12) to open an embedded xterm.js terminal connected directly to the host VM shell via SSH.
 - Proxied through the Cloudflare Worker with path routing (`/terminal/*`), injecting `Authorization: Bearer <TERMINAL_SECRET>` into the WebSocket stream to the local bridge daemon (`terminal-bridge.js` on `127.0.0.1:7681`).
 - Available globally across channels without requiring an active Zeron chat session.
+
+### 4.10 `/open` Control Dashboard Activity & `/dashboard` SPA
+- **`/open`:** Coordinates the Cloudflare Worker launch mode to `"dashboard"` and triggers Discord's native `LaunchActivity` response to open the embedded zero-Node Control Dashboard (`src/dashboard/index.html`) served at `/dashboard` by the internal `axum` server (`INTERNAL_HTTP_BIND`, default `127.0.0.1:7690`).
+- **Auth & Streaming:** `/dashboard/api/*` and `/dashboard/ws` require `Authorization: Bearer <DASHBOARD_SECRET>`, streaming `DashboardEvent` updates (`AgentEvent`, `ApprovalPending`, `ApprovalResolved`, `GitHubSynced`, `DiscordSynced`).
+
+### 4.11 `/memory` & `DbStore` (SQLite + FTS5)
+- **`/memory`:** Provides `search`, `add`, and `forget` subcommands backed by SQLite FTS5 (`memory_entries` + `memory_fts` using `porter unicode61` tokenization).
+- **`DbStore` (`src/db/`):** Manages WAL-mode SQLite (`SQLITE_DB_PATH`, default `./zeron.db`) with tables `sessions`, `preferences`, `messages`, `memory_entries` + `memory_fts`, `skills` + `skills_fts`, `channel_skills`, `tool_approvals`, and `github_sync_state`.
+
+### 4.12 `InteractionBridge`, Components V2 & `/mcp` (`rmcp 3.12`)
+- **`InteractionBridge` (`src/bridge/`):** Single-use `tokio::sync::oneshot` channels for approval cards and modal submissions with actor authorization (`is_authorized_actor`) and TTL expiration (`APPROVAL_TIMEOUT_SECS`, default `300`).
+- **Components V2 (`src/discord/components_v2.rs`):** Sends raw `IS_COMPONENTS_V2` (`1 << 15`) payloads (`Container`, `TextDisplay`, `Separator`, `Section`, `ActionRow`, `Button`, `StringSelect`).
+- **Discord Control MCP (`/mcp`):** `rmcp 3.12` `StreamableHttpService` (`DiscordControlServer`) protected by `Authorization: Bearer <MCP_AUTH_TOKEN>`, gating destructive Discord actions behind `InteractionBridge` approval cards.
+
+### 4.13 `octocrab` GitHub Sync
+- `GitHubClient` (`src/github/`) syncs PRs, issues, and workflow runs into `github_sync_state` (with a 300s background loop in `src/main.rs` when `GITHUB_REPO` is configured or auto-discovered from `.git/config`) and supports syncing repository updates into Discord categories/channels/forums (`sync_repo_to_discord`).
 
 ---
 
