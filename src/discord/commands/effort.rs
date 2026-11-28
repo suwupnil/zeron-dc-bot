@@ -30,8 +30,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     let level_name = match level_option {
         Some(lvl) => lvl.trim(),
         None => {
-            let edit = EditInteractionResponse::new()
-                .content("❌ Missing required argument: `level`");
+            let edit =
+                EditInteractionResponse::new().content("❌ Missing required argument: `level`");
             command.edit_response(&ctx.http, edit).await?;
             return Ok(());
         }

@@ -61,7 +61,9 @@ pub fn build_zeron_prompt(
     // 3. Images section
     if !images.is_empty() {
         let mut img_block = String::new();
-        img_block.push_str("See the attached image(s).\nAttached images (local files — open them to view):");
+        img_block.push_str(
+            "See the attached image(s).\nAttached images (local files — open them to view):",
+        );
         for img in &images {
             if let MediaAttachment::Image { path, ocr_text, .. } = img {
                 let abs = to_absolute_path_string(path);
@@ -84,7 +86,9 @@ pub fn build_zeron_prompt(
     // 4. Files section
     if !files.is_empty() {
         let mut file_block = String::new();
-        file_block.push_str("See the attached file(s).\nAttached files (local files — open them to view):");
+        file_block.push_str(
+            "See the attached file(s).\nAttached files (local files — open them to view):",
+        );
         for f in &files {
             if let MediaAttachment::File { path, .. } = f {
                 let abs = to_absolute_path_string(path);

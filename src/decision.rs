@@ -175,8 +175,12 @@ impl DecisionClient {
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(ref rt) = self.refresh_token {
                 warn!("Clef received 401 Unauthorized, attempting OAuth token refresh...");
-                if let Some(new_token) = crate::media::ocr::refresh_cloudflare_oauth_token(rt, &self.http).await {
-                    res = self.http.post(&url)
+                if let Some(new_token) =
+                    crate::media::ocr::refresh_cloudflare_oauth_token(rt, &self.http).await
+                {
+                    res = self
+                        .http
+                        .post(&url)
                         .bearer_auth(&new_token)
                         .json(&body)
                         .timeout(std::time::Duration::from_secs(5))
@@ -292,8 +296,12 @@ impl DecisionClient {
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(ref rt) = self.refresh_token {
                 warn!("Clef received 401 Unauthorized, attempting OAuth token refresh...");
-                if let Some(new_token) = crate::media::ocr::refresh_cloudflare_oauth_token(rt, &self.http).await {
-                    res = self.http.post(&url)
+                if let Some(new_token) =
+                    crate::media::ocr::refresh_cloudflare_oauth_token(rt, &self.http).await
+                {
+                    res = self
+                        .http
+                        .post(&url)
                         .bearer_auth(&new_token)
                         .json(&body)
                         .timeout(std::time::Duration::from_secs(5))

@@ -63,8 +63,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     let dir_input = match dir_option {
         Some(d) => d.trim(),
         None => {
-            let edit = EditInteractionResponse::new()
-                .content("❌ Missing required argument: `directory`");
+            let edit =
+                EditInteractionResponse::new().content("❌ Missing required argument: `directory`");
             command.edit_response(&ctx.http, edit).await?;
             return Ok(());
         }

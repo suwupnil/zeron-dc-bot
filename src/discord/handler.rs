@@ -62,7 +62,11 @@ fn format_media_summary(attachments: &[crate::media::MediaAttachment]) -> Option
         parts.push(format!(
             "{} {}",
             audio,
-            if audio == 1 { "voice note" } else { "voice notes" }
+            if audio == 1 {
+                "voice note"
+            } else {
+                "voice notes"
+            }
         ));
     }
     if files > 0 {
@@ -426,19 +430,19 @@ impl EventHandler for Handler {
         }
 
         // Extract attachments and build media summary
-        let attachments = match crate::media::extract_attachments(
-            &msg,
-            &self.state.config,
-            &self.http_client,
-        )
-        .await
-        {
-            Ok(atts) => atts,
-            Err(e) => {
-                warn!("Failed to extract attachments from message {}: {}", msg.id, e);
-                Vec::new()
-            }
-        };
+        let attachments =
+            match crate::media::extract_attachments(&msg, &self.state.config, &self.http_client)
+                .await
+            {
+                Ok(atts) => atts,
+                Err(e) => {
+                    warn!(
+                        "Failed to extract attachments from message {}: {}",
+                        msg.id, e
+                    );
+                    Vec::new()
+                }
+            };
 
         let media_summary = format_media_summary(&attachments);
 

@@ -26,6 +26,25 @@ futures = "0.3"
 shellexpand = "3.1"
 mime_guess = "2"
 base64 = "0.22"
+rig-core = { version = "0.47.1", features = ["reqwest", "rustls"] }
+rig-agent = "0.47.1"
+rig-rmcp = "0.47.1"
+rmcp = { version = "3.12.0", features = [
+    "server",
+    "macros",
+    "transport-streamable-http-server",
+    "transport-async-rw",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
+rmcp-macros = "3.12.0"
+rusqlite = { version = "0.43.0", features = ["bundled-full"] }
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+octocrab = "0.54.9"
+schemars = "1"
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.10"

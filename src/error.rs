@@ -17,6 +17,24 @@ pub enum BotError {
     #[error("Session error: {0}")]
     Session(String),
 
+    #[error("Database error: {0}")]
+    Db(String),
+
+    #[error("Rig agent error: {0}")]
+    Rig(String),
+
+    #[error("MCP server/client error: {0}")]
+    Mcp(String),
+
+    #[error("HTTP error: {0}")]
+    Http(String),
+
+    #[error("GitHub error: {0}")]
+    GitHub(String),
+
+    #[error("Interaction bridge error: {0}")]
+    Bridge(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -33,6 +51,24 @@ pub enum BotError {
 impl From<serenity::Error> for BotError {
     fn from(err: serenity::Error) -> Self {
         BotError::Discord(Box::new(err))
+    }
+}
+
+impl From<rusqlite::Error> for BotError {
+    fn from(err: rusqlite::Error) -> Self {
+        BotError::Db(err.to_string())
+    }
+}
+
+impl From<reqwest::Error> for BotError {
+    fn from(err: reqwest::Error) -> Self {
+        BotError::Http(err.to_string())
+    }
+}
+
+impl From<octocrab::Error> for BotError {
+    fn from(err: octocrab::Error) -> Self {
+        BotError::GitHub(err.to_string())
     }
 }
 
