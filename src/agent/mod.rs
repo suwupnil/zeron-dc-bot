@@ -1,4 +1,7 @@
 pub mod magpie;
+pub mod rig_backend;
+pub mod router;
+pub mod tools;
 
 use crate::error::BotResult;
 use crate::state::{SessionData, SessionOrigin};
@@ -6,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 pub use magpie::MagpieClient;
+pub use rig_backend::RigNativeBackend;
+pub use router::BackendRouter;
 
 /// Metadata describing an available agent harness (e.g. `rig`, `codex`, `claude-code`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
