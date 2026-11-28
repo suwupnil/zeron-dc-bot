@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zeron Control Dashboard</title>
+  <style>
+    :root {
+      --bg: #1e1f22;
+      --panel: #2b2d31;
+      --card: #313338;
+      --border: #3f4147;
+      --text: #f2f3f5;
+      --muted: #949ba4;
+      --accent: #5865f2;
+      --green: #23a55a;
+      --red: #da373c;
+      --yellow: #f0b232;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: #57f287; border-color: #23a55a; }
+    nav { display: flex; gap: 6px; flex-wrap: wrap; }
+    nav button {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    nav button.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    main {
+      padding: 20px;
+      max-width: 1200px;
+      width: 100%;
+      margin: 0 auto;
+      flex: 1;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h2 { margin: 0 0 12px 0; font-size: 15px; color: var(--text); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    button.btn {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    button.btn.green { background: var(--green); }
+    button.btn.red { background: var(--red); }
+    button.btn.ghost { background: var(--panel); border: 1px solid var(--border); }
+    .item {
+      border-top: 1px solid var(--border);
+      padding: 10px 0;
+      font-size: 13px;
+    }
+    .item:first-child { border-top: none; padding-top: 0; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .tab { display: none; }
+    .tab.active { display: block; }
+    pre {
+      background: var(--bg);
+      padding: 10px;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 12px;
+      margin: 6px 0 0 0;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Zeron Control Dashboard</span>
+      <span id="ipc-status" class="badge">Standalone</span>
+      <span id="ws-status" class="badge">WS: connecting</span>
+    </div>
+    <nav>
+      <button class="active" data-tab="overview">Overview</button>
+      <button data-tab="sessions">Sessions</button>
+      <button data-tab="memory">Memory</button>
+      <button data-tab="skills">Skills</button>
+      <button data-tab="github">GitHub &amp; Discord Sync</button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="tab-overview" class="tab active">
+      <div class="grid">
+        <div class="card">
+          <h2>Pending Tool Approvals</h2>
+          <div id="approvals-list" class="muted">Loading...</div>
+        </div>
+        <div class="card">
+          <h2>Magpie Gateway &amp; Models</h2>
+          <div id="magpie-info" class="muted">Loading...</div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Live Event Stream</h2>
+        <div id="ws-log" class="mono muted">Waiting for events...</div>
+      </div>
+    </section>
+
+    <section id="tab-sessions" class="tab">
+      <div class="card">
+        <h2>Active Sessions</h2>
+        <div id="sessions-list" class="muted">Loading...</div>
+      </div>
+      <div class="card">
+        <h2>Transcript Viewer</h2>
+        <div class="row">
+          <input id="transcript-channel" placeholder="Channel ID" />
+          <button class="btn" onclick="loadTranscript()">Load Messages</button>
+        </div>
+        <div id="transcript-list" class="muted">Select a session or enter a Channel ID.</div>
+      </div>
+    </section>
+
+    <section id="tab-memory" class="tab">
+      <div class="card">
+        <h2>SQLite FTS5 Memory Search</h2>
+        <div class="row">
+          <input id="memory-q" placeholder="Search memory..." style="flex:1" />
+          <button class="btn" onclick="loadMemory()">Search</button>
+        </div>
+        <div class="row">
+          <input id="mem-title" placeholder="New memory title" />
+          <input id="mem-tags" placeholder="Tags (comma separated)" />
+          <input id="mem-content" placeholder="Content" style="flex:1" />
+          <button class="btn green" onclick="createMemory()">Save</button>
+        </div>
+        <div id="memory-list" class="muted">Loading...</div>
+      </div>
+    </section>
+
+    <section id="tab-skills" class="tab">
+      <div class="card">
+        <h2>Indexed Skills</h2>
+        <div class="row">
+          <input id="skills-q" placeholder="Filter skills..." style="flex:1" />
+          <input id="skills-channel" placeholder="Channel ID (optional)" />
+          <button class="btn" onclick="loadSkills()">Refresh</button>
+        </div>
+        <div id="skills-list" class="muted">Loading...</div>
+      </div>
+    </section>
+
+    <section id="tab-github" class="tab">
+      <div class="card">
+        <h2>GitHub Repositories &amp; Sync</h2>
+        <div class="row">
+          <input id="gh-sync-repo" placeholder="owner/repo (optional)" />
+          <button class="btn" onclick="syncGitHub()">Sync Repo Now</button>
+          <button class="btn ghost" onclick="loadGitHub()">Refresh</button>
+        </div>
+        <div id="gh-repos-list" class="muted">Loading...</div>
+      </div>
+
+      <div class="card">
+        <h2>Sync Selected Repositories to Discord</h2>
+        <div class="row">
+          <input id="discord-guild-id" placeholder="Discord Guild ID" />
+          <select id="discord-sync-mode">
+            <option value="text_channel">Text Channels</option>
+            <option value="forum_channel">Forum Channels with Tags</option>
+          </select>
+          <input id="discord-category" placeholder="Category name (default: GitHub)" />
+          <button class="btn green" onclick="syncToDiscord()">Sync Selected to Discord</button>
+        </div>
+        <div id="discord-sync-result" class="muted"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // Pure vanilla-JS Discord Activity IPC shim via window.parent.postMessage (zero Node.js / SDK)
+    (function initDiscordIpc() {
+      const badge = document.getElementById("ipc-status");
+      if (window.parent && window.parent !== window) {
+        const frameId = new URLSearchParams(window.location.search).get("frame_id") || "zeron-dashboard";
+        window.addEventListener("message", (event) => {
+          const payload = event && event.data;
+          if (!payload) return;
+          if (payload.evt === "READY" || (Array.isArray(payload) && payload[0] === 1)) {
+            badge.textContent = "Discord Activity Connected";
+            badge.classList.add("ok");
+          }
+        });
+        try {
+          window.parent.postMessage([0, { v: 1, encoding: "json", frame_id: frameId }], "*");
+        } catch (_) {}
+      }
+    })();
+
+    const BASE = window.location.pathname.startsWith("/.proxy") ? "/.proxy/dashboard" : "/dashboard";
+
+    async function apiFetch(path, options) {
+      const res = await fetch(`${BASE}${path}`, {
+        headers: { "Content-Type": "application/json" },
+        ...options,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`HTTP ${res.status}: ${text}`);
+      }
+      return res.json();
+    }
+
+    document.querySelectorAll("nav button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("nav button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+      });
+    });
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[c]);
+    }
+
+    async function loadOverview() {
+      try {
+        const data = await apiFetch("/api/overview");
+        const approvalsEl = document.getElementById("approvals-list");
+        if (!data.pending_approvals.length) {
+          approvalsEl.innerHTML = `<div class="muted">No pending approvals.</div>`;
+        } else {
+          approvalsEl.innerHTML = data.pending_approvals.map((a) => `
+            <div class="item">
+              <div><strong>${esc(a.tool_name)}</strong> <span class="muted">(channel ${esc(a.channel_id)})</span></div>
+              <div>${esc(a.summary)}</div>
+              <div class="row" style="margin-top:6px">
+                <button class="btn green" onclick="resolveApproval('${esc(a.id)}', true)">Approve</button>
+                <button class="btn red" onclick="resolveApproval('${esc(a.id)}', false)">Deny</button>
+              </div>
+            </div>
+          `).join("");
+        }
+
+        const magpieEl = document.getElementById("magpie-info");
+        magpieEl.innerHTML = `
+          <div>Gateway: <span class="mono">${esc(data.magpie_gateway_url)}</span> (${data.magpie_reachable ? "reachable" : "offline"})</div>
+          <div class="muted" style="margin-top:6px">Models (${data.magpie_models.length}): ${data.magpie_models.map((m) => esc(m.id)).join(", ") || "none"}</div>
+        `;
+
+        const sessEl = document.getElementById("sessions-list");
+        if (!data.sessions.length) {
+          sessEl.innerHTML = `<div class="muted">No active sessions.</div>`;
+        } else {
+          sessEl.innerHTML = data.sessions.map((s) => `
+            <div class="item">
+              <div><strong>${esc(s.title)}</strong> <span class="mono">(${esc(s.channel_id)})</span></div>
+              <div class="muted">${esc(s.harness)} / ${esc(s.model || "default")} · ${esc(s.project_dir)}</div>
+              <button class="btn ghost" style="margin-top:6px" onclick="selectSession('${esc(s.channel_id)}')">View Transcript</button>
+            </div>
+          `).join("");
+        }
+      } catch (err) {
+        document.getElementById("approvals-list").textContent = err.message;
+      }
+    }
+
+    async function resolveApproval(id, approved) {
+      await apiFetch(`/api/approvals/${encodeURIComponent(id)}`, {
+        method: "POST",
+        body: JSON.stringify({ approved }),
+      });
+      await loadOverview();
+    }
+
+    function selectSession(channelId) {
+      document.getElementById("transcript-channel").value = channelId;
+      loadTranscript();
+    }
+
+    async function loadTranscript() {
+      const channelId = document.getElementById("transcript-channel").value.trim();
+      if (!channelId) return;
+      const data = await apiFetch(`/api/sessions/${encodeURIComponent(channelId)}/messages`);
+      const el = document.getElementById("transcript-list");
+      el.innerHTML = data.messages.length
+        ? data.messages.map((m) => `<div class="item"><strong>${esc(m.role)}</strong>: ${esc(m.content)}</div>`).join("")
+        : `<div class="muted">No messages recorded for channel ${esc(channelId)}.</div>`;
+    }
+
+    async function loadMemory() {
+      const q = document.getElementById("memory-q").value.trim();
+      const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+      const data = await apiFetch(`/api/memory${qs}`);
+      const el = document.getElementById("memory-list");
+      el.innerHTML = data.entries.length
+        ? data.entries.map((e) => `
+          <div class="item">
+            <div><strong>${esc(e.title)}</strong> <span class="badge">${esc(e.scope)}</span></div>
+            <div>${esc(e.content)}</div>
+            <div class="row" style="margin-top:6px">
+              <button class="btn red" onclick="deleteMemory(${e.id})">Delete</button>
+            </div>
+          </div>
+        `).join("")
+        : `<div class="muted">No memory entries found.</div>`;
+    }
+
+    async function createMemory() {
+      const title = document.getElementById("mem-title").value.trim();
+      const content = document.getElementById("mem-content").value.trim();
+      const tags = document.getElementById("mem-tags").value.trim();
+      if (!title || !content) return;
+      await apiFetch("/api/memory", {
+        method: "POST",
+        body: JSON.stringify({ title, content, tags }),
+      });
+      document.getElementById("mem-title").value = "";
+      document.getElementById("mem-content").value = "";
+      await loadMemory();
+    }
+
+    async function deleteMemory(id) {
+      await apiFetch(`/api/memory/${id}`, { method: "DELETE" });
+      await loadMemory();
+    }
+
+    async function loadSkills() {
+      const q = document.getElementById("skills-q").value.trim();
+      const cid = document.getElementById("skills-channel").value.trim();
+      const params = new URLSearchParams();
+      if (q) params.set("q", q);
+      if (cid) params.set("channel_id", cid);
+      const data = await apiFetch(`/api/skills?${params.toString()}`);
+      const el = document.getElementById("skills-list");
+      el.innerHTML = data.skills.length
+        ? data.skills.map((s) => `
+          <div class="item">
+            <div><strong>${esc(s.name)}</strong> <span class="muted">${esc(s.source)}</span></div>
+            <div class="muted">${esc(s.description)}</div>
+          </div>
+        `).join("")
+        : `<div class="muted">No skills indexed.</div>`;
+    }
+
+    async function loadGitHub() {
+      const data = await apiFetch("/api/github/repos");
+      const el = document.getElementById("gh-repos-list");
+      if (!data.repos.length) {
+        el.innerHTML = `<div class="muted">No repositories discovered. Set GITHUB_TOKEN or GITHUB_REPO.</div>`;
+        return;
+      }
+      el.innerHTML = data.repos.map((r) => `
+        <div class="item">
+          <label class="row" style="margin:0">
+            <input type="checkbox" class="gh-repo-check" value="${esc(r.full_name)}" />
+            <strong>${esc(r.full_name)}</strong>
+            <span class="muted">${esc(r.description || "")}</span>
+          </label>
+        </div>
+      `).join("");
+    }
+
+    async function syncGitHub() {
+      const repo = document.getElementById("gh-sync-repo").value.trim() || null;
+      await apiFetch("/api/github/sync", {
+        method: "POST",
+        body: JSON.stringify({ repo }),
+      });
+      await loadGitHub();
+      await loadOverview();
+    }
+
+    async function syncToDiscord() {
+      const guildId = Number(document.getElementById("discord-guild-id").value.trim());
+      const mode = document.getElementById("discord-sync-mode").value;
+      const category = document.getElementById("discord-category").value.trim() || null;
+      const repos = Array.from(document.querySelectorAll(".gh-repo-check:checked")).map((c) => c.value);
+      const out = document.getElementById("discord-sync-result");
+      if (!guildId || !repos.length) {
+        out.textContent = "Enter a Guild ID and select at least one repository.";
+        return;
+      }
+      const res = await apiFetch("/api/github/sync-discord", {
+        method: "POST",
+        body: JSON.stringify({ guild_id: guildId, repos, mode, category_name: category }),
+      });
+      out.innerHTML = `<pre>${esc(JSON.stringify(res, null, 2))}</pre>`;
+    }
+
+    function connectWs() {
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${window.location.host}${BASE}/ws`);
+      const badge = document.getElementById("ws-status");
+      const logEl = document.getElementById("ws-log");
+      ws.onopen = () => {
+        badge.textContent = "WS: live";
+        badge.classList.add("ok");
+      };
+      ws.onclose = () => {
+        badge.textContent = "WS: closed";
+        badge.classList.remove("ok");
+        setTimeout(connectWs, 3000);
+      };
+      ws.onmessage = (evt) => {
+        const line = document.createElement("div");
+        line.textContent = evt.data;
+        logEl.prepend(line);
+        if (evt.data.includes("approval")) loadOverview();
+      };
+    }
+
+    loadOverview();
+    loadMemory();
+    loadSkills();
+    loadGitHub();
+    connectWs();
+  </script>
+</body>
+</html>

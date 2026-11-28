@@ -5,6 +5,7 @@ pub mod interrupt;
 pub mod magpie;
 pub mod mcp;
 pub mod model;
+pub mod open;
 pub mod resume;
 pub mod skills;
 pub mod spawn;
