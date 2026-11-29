@@ -238,6 +238,12 @@ else
 
     chmod +x "$TMP_DIR/zeron-dc-bot"
 
+    if [ -f "$TMP_DIR/zeron-dc-bot.agent.mjs" ]; then
+        mkdir -p "$INSTALL_DIR/magpie"
+        cp "$TMP_DIR/zeron-dc-bot.agent.mjs" "$INSTALL_DIR/magpie/zeron-dc-bot.agent.mjs"
+        chown -R "$TARGET_USER:$TARGET_USER" "$INSTALL_DIR/magpie" 2>/dev/null || true
+    fi
+
     if [ -w "$BIN_DIR" ] || (! [ -e "$BIN_DIR" ] && [ -w "$(dirname "$BIN_DIR")" ]); then
         mkdir -p "$BIN_DIR"
         cp "$TMP_DIR/zeron-dc-bot" "$BIN_DIR/zeron-dc-bot"
@@ -572,6 +578,69 @@ EOF
     chmod 600 "$ENV_FILE"
     chown "$TARGET_USER:$TARGET_USER" "$ENV_FILE" 2>/dev/null || true
     printf "\n%b✔ Saved configuration to %s (permissions: 0600)%b\n\n" "$GREEN" "$ENV_FILE" "$RESET"
+fi
+
+# 4b. Install Magpie (if missing) and Register zeron-dc-bot Agent Plugin
+printf "%b===> Step 2b: Magpie Gateway & Agent Plugin Setup%b\n" "$CYAN" "$RESET"
+
+run_as_target_user() {
+    if [ "$(id -un)" = "$TARGET_USER" ]; then
+        "$@"
+    elif command -v sudo &>/dev/null; then
+        sudo -u "$TARGET_USER" HOME="$TARGET_HOME" "$@"
+    else
+        su - "$TARGET_USER" -c "$(printf '%q ' "$@")"
+    fi
+}
+
+find_magpie_bin() {
+    if command -v magpie &>/dev/null; then
+        command -v magpie
+    elif [ -x "${TARGET_HOME}/.local/bin/magpie" ]; then
+        echo "${TARGET_HOME}/.local/bin/magpie"
+    elif [ -x "/Applications/magpie.app/Contents/MacOS/magpie" ]; then
+        echo "/Applications/magpie.app/Contents/MacOS/magpie"
+    else
+        echo ""
+    fi
+}
+
+MAGPIE_BIN="$(find_magpie_bin)"
+if [ -z "$MAGPIE_BIN" ]; then
+    printf "%bMagpie CLI not found. Installing Magpie...%b\n" "$YELLOW" "$RESET"
+    if [ "${NON_INTERACTIVE:-0}" = "1" ] || true; then
+        run_as_target_user sh -c 'curl -fsSL https://usemagpie.ai/install.sh | sh' || true
+    fi
+    MAGPIE_BIN="$(find_magpie_bin)"
+fi
+
+PLUGIN_DEST="${INSTALL_DIR}/magpie/zeron-dc-bot.agent.mjs"
+if [ ! -f "$PLUGIN_DEST" ]; then
+    mkdir -p "${INSTALL_DIR}/magpie"
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../magpie/zeron-dc-bot.agent.mjs" ]; then
+        cp "${SCRIPT_DIR}/../magpie/zeron-dc-bot.agent.mjs" "$PLUGIN_DEST"
+    else
+        curl -fsSL "https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/magpie/zeron-dc-bot.agent.mjs" -o "$PLUGIN_DEST" || true
+    fi
+    chown -R "$TARGET_USER:$TARGET_USER" "${INSTALL_DIR}/magpie" 2>/dev/null || true
+fi
+
+ZERON_MAGPIE_CFG="${TARGET_HOME}/.config/zeron-dc-bot/magpie.json"
+if [ ! -f "$ZERON_MAGPIE_CFG" ]; then
+    mkdir -p "$(dirname "$ZERON_MAGPIE_CFG")"
+    echo '{}' > "$ZERON_MAGPIE_CFG"
+    chown -R "$TARGET_USER:$TARGET_USER" "${TARGET_HOME}/.config/zeron-dc-bot" 2>/dev/null || true
+fi
+
+if [ -n "$MAGPIE_BIN" ] && [ -f "$PLUGIN_DEST" ]; then
+    if run_as_target_user "$MAGPIE_BIN" plugin add "$PLUGIN_DEST"; then
+        printf "%b✔ Installed Magpie agent plugin from %s%b\n\n" "$GREEN" "$PLUGIN_DEST" "$RESET"
+    else
+        printf "%bNotice: Failed to register Magpie plugin automatically; run: %s plugin add %s%b\n\n" "$YELLOW" "$MAGPIE_BIN" "$PLUGIN_DEST" "$RESET"
+    fi
+else
+    printf "%bNotice: Magpie CLI unavailable; skipping plugin registration.%b\n\n" "$YELLOW" "$RESET"
 fi
 
 # 5. Setup Systemd Service (Linux only)

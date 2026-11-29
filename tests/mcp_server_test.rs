@@ -119,8 +119,6 @@ async fn test_mcp_list_tools_and_memory_skills_roundtrip() {
         "discord_list_roles",
         "discord_list_scheduled_events",
         "discord_create_scheduled_event",
-        "memory_search",
-        "memory_upsert",
         "skills_list",
         "skill_load",
         "discord_prompt_modal",
@@ -135,45 +133,6 @@ async fn test_mcp_list_tools_and_memory_skills_roundtrip() {
             "Missing expected MCP tool '{expected}' in {names:?}"
         );
     }
-
-    // memory_upsert -> memory_search
-    let upsert_res = client
-        .call_tool(
-            CallToolRequestParams::new("memory_upsert").with_arguments(
-                json!({
-                    "scope": "channel:42",
-                    "title": "Deploy Runbook",
-                    "content": "Always run cargo test before restarting systemd",
-                    "tags": "deploy,rust"
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("memory_upsert");
-    let upsert_json: Value = serde_json::from_str(&extract_text(&upsert_res)).unwrap();
-    assert_eq!(upsert_json["created"], true);
-
-    let search_res = client
-        .call_tool(
-            CallToolRequestParams::new("memory_search").with_arguments(
-                json!({
-                    "query": "systemd",
-                    "scope": "channel:42",
-                    "limit": 5
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("memory_search");
-    let search_json: Value = serde_json::from_str(&extract_text(&search_res)).unwrap();
-    assert_eq!(search_json["memories"].as_array().unwrap().len(), 1);
-    assert_eq!(search_json["memories"][0]["title"], "Deploy Runbook");
 
     // skills_list -> skill_load
     let skills_res = client

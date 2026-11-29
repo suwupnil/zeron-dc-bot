@@ -10,7 +10,7 @@ use axum::extract::{Request, State};
 use axum::http::{header::AUTHORIZATION, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -169,14 +169,6 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             "/dashboard/api/sessions/{channel_id}/messages",
             get(api::get_session_messages),
         )
-        .route(
-            "/dashboard/api/memory",
-            get(api::list_or_search_memory).post(api::create_memory),
-        )
-        .route(
-            "/dashboard/api/memory/{id}",
-            put(api::update_memory).delete(api::delete_memory),
-        )
         .route("/dashboard/api/skills", get(api::list_skills))
         .route(
             "/dashboard/api/skills/{name}/toggle",
@@ -280,35 +272,7 @@ mod tests {
         assert!(overview_json["sessions"].is_array());
         assert!(overview_json["pending_approvals"].is_array());
 
-        // 4. Memory CRUD + FTS5 search
-        let create_mem = client
-            .post(format!("{}/dashboard/api/memory", base_url))
-            .header("Authorization", "Bearer super-secret-dashboard-token")
-            .json(&serde_json::json!({
-                "scope": "global",
-                "title": "Dashboard Auth Rule",
-                "content": "Never embed DASHBOARD_SECRET in index.html",
-                "tags": "security,axum"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(create_mem.status(), StatusCode::CREATED);
-
-        let search_mem = client
-            .get(format!(
-                "{}/dashboard/api/memory?q=DASHBOARD_SECRET",
-                base_url
-            ))
-            .header("Authorization", "Bearer super-secret-dashboard-token")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(search_mem.status(), StatusCode::OK);
-        let search_json: serde_json::Value = search_mem.json().await.unwrap();
-        assert_eq!(search_json["entries"].as_array().unwrap().len(), 1);
-
-        // 5. Approval resolution resolves InteractionBridge oneshot
+        // 4. Approval resolution resolves InteractionBridge oneshot
         let (req, rx) = bridge
             .register_approval(4242, Some(777), "shell", "Run cargo test", None, None)
             .await;

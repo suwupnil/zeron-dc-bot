@@ -24,8 +24,8 @@ use uuid::Uuid;
 use crate::agent::tools::fs::{
     EditFileTool, GrepTool, ListDirTool, ReadFileTool, WorkspaceOrganiseTool, WriteFileTool,
 };
-use crate::agent::tools::memory_tools::{MemorySaveTool, MemorySearchTool, SkillReadTool};
 use crate::agent::tools::shell::ShellExecTool;
+use crate::agent::tools::skill_tools::SkillReadTool;
 use crate::agent::tools::{ApprovalHook, ToolExecutionContext};
 use crate::agent::{
     AgentBackend, AgentEvent, AgentTurnOutput, BackendSessionHandle, ChatMessageRecord,
@@ -38,7 +38,6 @@ use crate::error::{BotError, BotResult};
 use crate::state::{SessionData, SessionOrigin};
 
 const MAX_HISTORY_TURNS: u32 = 20;
-const MAX_MEMORY_CONTEXT: u32 = 5;
 const MAX_SKILLS_CONTEXT: u32 = 40;
 const DEFAULT_MAX_AGENT_TURNS: usize = 25;
 
@@ -284,6 +283,9 @@ impl RigNativeBackend {
         {
             return Ok(m.to_string());
         }
+        if let Some(m) = crate::agent::MagpieAgentConfig::load_default().and_then(|c| c.model) {
+            return Ok(m);
+        }
         let models = self.magpie.list_models().await?;
         models.into_iter().next().map(|m| m.id).ok_or_else(|| {
             BotError::Rig("No model configured and Magpie /v1/models returned empty".into())
@@ -336,7 +338,7 @@ impl RigNativeBackend {
     async fn build_system_preamble(
         &self,
         session: &SessionData,
-        prompt: &str,
+        _prompt: &str,
         workspace_root: &std::path::Path,
         has_workspace: bool,
     ) -> String {
@@ -356,7 +358,7 @@ impl RigNativeBackend {
                  Guidelines:\n\
                  - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
                  - write_file, edit_file, workspace_organise, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
-                 - Use memory_search and memory_save to recall or store durable facts.\n\
+                 - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) to recall or store cross-agent persistent memory.\n\
                  - Use skill_read when you need the full SKILL.md instructions for an available skill.",
                 workspace_root.display(),
                 session.chat_id,
@@ -369,7 +371,7 @@ impl RigNativeBackend {
                  {}\n\
                  Guidelines:\n\
                  - Respond naturally and concisely.\n\
-                 - Use memory_search and memory_save when asked to recall or store durable facts.\n\
+                 - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) when asked to recall or store persistent memory.\n\
                  - Use skill_read when you need instructions for an available skill.",
                 session.chat_id, discord_context
             )
@@ -379,21 +381,6 @@ impl RigNativeBackend {
         if let Some(ref handoff) = session.handoff_context {
             if !handoff.trim().is_empty() {
                 sections.push(format!("## Handoff Context\n{}", handoff.trim()));
-            }
-        }
-
-        // Top-K relevant FTS5 memory entries
-        if let Ok(memories) = self
-            .db
-            .search_memories(prompt, None, MAX_MEMORY_CONTEXT)
-            .await
-        {
-            if !memories.is_empty() {
-                let lines: Vec<String> = memories
-                    .into_iter()
-                    .map(|m| format!("- [{}] {}: {}", m.scope, m.title, m.content))
-                    .collect();
-                sections.push(format!("## Relevant Memory\n{}", lines.join("\n")));
             }
         }
 
@@ -443,8 +430,6 @@ impl RigNativeBackend {
             "edit_file",
             "workspace_organise",
             "shell_exec",
-            "memory_search",
-            "memory_save",
             "skill_read",
         ];
         let mut dynamic_tools = Vec::new();
@@ -629,10 +614,7 @@ impl AgentBackend for RigNativeBackend {
                 .tool(ShellExecTool::new(tool_ctx.clone()));
         }
 
-        builder = builder
-            .tool(MemorySearchTool::new(tool_ctx.clone()))
-            .tool(MemorySaveTool::new(tool_ctx.clone()))
-            .tool(SkillReadTool::new(tool_ctx));
+        builder = builder.tool(SkillReadTool::new(tool_ctx));
 
         let mcp_tools = self.connect_mcp_tools().await;
         if !mcp_tools.is_empty() {
@@ -991,9 +973,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("hello.txt"), "magic-42\n").unwrap();
         let db = DbStore::open_in_memory().unwrap();
-        db.insert_memory("global", "Tip", "Always check hello.txt", "test", "user")
-            .await
-            .unwrap();
 
         let (base_url, mock_state) = spawn_mock_magpie(0).await;
         let magpie = MagpieClient::new(base_url, None);

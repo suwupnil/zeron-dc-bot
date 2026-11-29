@@ -8,7 +8,7 @@ use crate::state::{SessionData, SessionOrigin};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-pub use magpie::MagpieClient;
+pub use magpie::{MagpieAgentConfig, MagpieClient};
 pub use rig_backend::RigNativeBackend;
 pub use router::BackendRouter;
 

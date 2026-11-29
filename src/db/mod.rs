@@ -1,5 +1,4 @@
 pub mod history;
-pub mod memory;
 pub mod schema;
 pub mod sessions;
 pub mod skills;
@@ -14,7 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
 pub use history::{MessageRecord, NewMessage};
-pub use memory::MemoryEntry;
 pub use skills::SkillRecord;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

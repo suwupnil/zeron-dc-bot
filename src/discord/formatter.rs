@@ -1,8 +1,6 @@
 pub struct MessageChunker;
 
 impl MessageChunker {
-    /// Split a long text into chunks <= max_len (default 1950 to be safely within Discord's 2000 limit)
-    /// Preserves code blocks across boundaries so syntax highlighting and formatting remain intact.
     pub fn split_message(text: &str, max_len: usize) -> Vec<String> {
         if text.len() <= max_len {
             return vec![text.to_string()];

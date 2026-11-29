@@ -35,8 +35,6 @@ async fn test_wal_pragmas_and_schema_migrations() {
         "sessions",
         "preferences",
         "messages",
-        "memory_entries",
-        "memory_fts",
         "skills",
         "skills_fts",
         "channel_skills",
@@ -138,84 +136,6 @@ async fn test_legacy_json_to_sqlite_migration_via_app_state() {
         .unwrap();
     assert_eq!(report.sessions_imported, 0);
     assert!(!report.preferences_imported);
-}
-
-#[tokio::test]
-async fn test_fts5_bm25_memory_search_update_delete() {
-    let db = DbStore::open_in_memory().unwrap();
-
-    let id1 = db
-        .insert_memory(
-            "project:/repo",
-            "SQLite WAL Concurrency",
-            "Use WAL journal mode and spawn_blocking for rusqlite access.",
-            "sqlite,rust,concurrency",
-            "agent",
-        )
-        .await
-        .unwrap();
-    let id2 = db
-        .insert_memory(
-            "project:/repo",
-            "Discord Formatting",
-            "Split messages at 1950 chars while preserving code fences. Also mentions sqlite briefly.",
-            "discord,formatter",
-            "user",
-        )
-        .await
-        .unwrap();
-    let id3 = db
-        .insert_memory(
-            "global",
-            "Global Rust Tip",
-            "Never hold a tokio RwLock across an await point.",
-            "rust,async",
-            "user",
-        )
-        .await
-        .unwrap();
-
-    // Title match + tag match on id1 should rank above incidental body match on id2
-    let hits = db
-        .search_memories("sqlite", Some("project:/repo"), 10)
-        .await
-        .unwrap();
-    assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0].id, id1);
-    assert_eq!(hits[1].id, id2);
-    assert!(hits[0].score.is_some());
-
-    // Punctuation-heavy query should not trigger FTS5 syntax error
-    let punct_hits = db
-        .search_memories("spawn_blocking: (rusqlite-access!)", None, 10)
-        .await
-        .unwrap();
-    assert!(!punct_hits.is_empty());
-
-    // Update id1: replace sqlite/WAL with PostgreSQL; old term should no longer match id1
-    let updated = db
-        .update_memory(
-            id1,
-            "Postgres Pooling",
-            "Use connection pooling for external databases.",
-            "postgres,database",
-        )
-        .await
-        .unwrap();
-    assert!(updated);
-
-    let after_update_old = db.search_memories("sqlite", None, 10).await.unwrap();
-    assert_eq!(after_update_old.len(), 1);
-    assert_eq!(after_update_old[0].id, id2);
-
-    let after_update_new = db.search_memories("pooling", None, 10).await.unwrap();
-    assert_eq!(after_update_new.len(), 1);
-    assert_eq!(after_update_new[0].id, id1);
-
-    // Delete id3 and verify FTS index no longer returns it
-    assert!(db.delete_memory(id3).await.unwrap());
-    let after_delete = db.search_memories("RwLock", None, 10).await.unwrap();
-    assert!(after_delete.is_empty());
 }
 
 #[tokio::test]

@@ -29,6 +29,91 @@ struct GatewayJson {
     gateway_url: Option<String>,
 }
 
+/// Model entry written by Magpie's `zeron-dc-bot.agent.mjs` plugin into
+/// `~/.config/zeron-dc-bot/magpie.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MagpieAgentModelEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub efforts: Option<Vec<String>>,
+}
+
+/// Configuration written by Magpie's `zeron-dc-bot.agent.mjs` plugin.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagpieAgentConfig {
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+    #[serde(default)]
+    pub gateway_key: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub models: Option<Vec<MagpieAgentModelEntry>>,
+}
+
+impl MagpieAgentConfig {
+    /// Resolve the default path `~/.config/zeron-dc-bot/magpie.json` (or `ZERON_MAGPIE_CONFIG`).
+    pub fn default_path() -> Option<PathBuf> {
+        if let Some(explicit) = non_empty_env("ZERON_MAGPIE_CONFIG") {
+            let expanded = shellexpand::tilde(&explicit);
+            return Some(PathBuf::from(expanded.as_ref()));
+        }
+        if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+            return Some(PathBuf::from(xdg).join("zeron-dc-bot/magpie.json"));
+        }
+        non_empty_env("HOME").map(|h| PathBuf::from(h).join(".config/zeron-dc-bot/magpie.json"))
+    }
+
+    /// Load `magpie.json` if it exists and is valid JSON.
+    pub fn load_default() -> Option<Self> {
+        let path = Self::default_path()?;
+        Self::load_from_path(&path)
+    }
+
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let mut cfg: Self = serde_json::from_str(&raw).ok()?;
+        cfg.gateway_url = cfg
+            .gateway_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.gateway_key = cfg
+            .gateway_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.model = cfg
+            .model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some(cfg)
+    }
+
+    /// Convert the plugin-curated `models` list (when present and non-empty) to `ModelInfo`.
+    pub fn into_model_infos(self) -> Option<Vec<ModelInfo>> {
+        let entries = self.models?;
+        if entries.is_empty() {
+            return None;
+        }
+        Some(
+            entries
+                .into_iter()
+                .map(|m| ModelInfo {
+                    id: m.id,
+                    label: m
+                        .name
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    description: None,
+                    reasoning_levels: m.efforts.unwrap_or_default(),
+                })
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct MagpieModelsEnvelope {
     #[serde(default)]
@@ -111,6 +196,13 @@ impl MagpieClient {
         format!("{}/chat/completions", self.base_url)
     }
 
+    /// Derive the external Magpie Memory Streamable HTTP MCP URL (`<origin>/mcp/magpie/memory`).
+    pub fn memory_mcp_url(&self) -> String {
+        let trimmed = self.base_url.trim_end_matches('/');
+        let origin = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        format!("{}/mcp/magpie/memory", origin)
+    }
+
     /// Build Magpie caller metadata and optional auth headers for gateway requests.
     pub fn caller_headers(
         &self,
@@ -148,11 +240,17 @@ impl MagpieClient {
 
     /// Return `true` if `GET /v1/models` succeeds.
     pub async fn health_check(&self) -> bool {
-        self.list_models().await.is_ok()
+        self.fetch_gateway_models().await.is_ok()
     }
 
-    /// Fetch available models from `GET /v1/models`, using a 30-second in-memory cache.
+    /// Fetch available models: prefers Magpie agent plugin's curated list (`~/.config/zeron-dc-bot/magpie.json`),
+    /// falling back to `GET /v1/models` with a 30-second in-memory cache.
     pub async fn list_models(&self) -> BotResult<Vec<ModelInfo>> {
+        if let Some(curated) = MagpieAgentConfig::load_default().and_then(|c| c.into_model_infos())
+        {
+            return Ok(curated);
+        }
+
         {
             let guard = self.models_cache.lock().await;
             if let Some((cached_at, ref models)) = *guard {
@@ -162,6 +260,17 @@ impl MagpieClient {
             }
         }
 
+        let models = self.fetch_gateway_models().await?;
+
+        {
+            let mut guard = self.models_cache.lock().await;
+            *guard = Some((Instant::now(), models.clone()));
+        }
+
+        Ok(models)
+    }
+
+    async fn fetch_gateway_models(&self) -> BotResult<Vec<ModelInfo>> {
         let mut req = self.http.get(self.models_url());
         if let Some(ref key) = self.api_key {
             req = req.bearer_auth(key);
@@ -196,12 +305,6 @@ impl MagpieClient {
             };
 
         let models: Vec<ModelInfo> = entries.into_iter().map(map_model_entry).collect();
-
-        {
-            let mut guard = self.models_cache.lock().await;
-            *guard = Some((Instant::now(), models.clone()));
-        }
-
         Ok(models)
     }
 }
@@ -486,5 +589,43 @@ mod tests {
             headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
             Some("Bearer gw-token")
         );
+    }
+
+    #[test]
+    fn test_magpie_agent_config_and_memory_mcp_url() {
+        let client = MagpieClient::new("http://127.0.0.1:3425/v1", None);
+        assert_eq!(
+            client.memory_mcp_url(),
+            "http://127.0.0.1:3425/mcp/magpie/memory"
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("magpie.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "gatewayUrl": "http://127.0.0.1:3425/v1",
+                "gatewayKey": "magpie-zeron-dc-bot",
+                "model": "devin/swe-2-flash",
+                "models": [
+                    {
+                        "id": "devin/swe-2-flash",
+                        "name": "SWE-2 Flash · Devin",
+                        "efforts": ["medium", "high", "max"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = MagpieAgentConfig::load_from_path(&path).unwrap();
+        assert_eq!(cfg.gateway_url.as_deref(), Some("http://127.0.0.1:3425/v1"));
+        assert_eq!(cfg.gateway_key.as_deref(), Some("magpie-zeron-dc-bot"));
+        assert_eq!(cfg.model.as_deref(), Some("devin/swe-2-flash"));
+        let models = cfg.into_model_infos().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "devin/swe-2-flash");
+        assert_eq!(models[0].label.as_deref(), Some("SWE-2 Flash · Devin"));
+        assert_eq!(models[0].reasoning_levels, vec!["medium", "high", "max"]);
     }
 }

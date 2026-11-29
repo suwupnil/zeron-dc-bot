@@ -1,7 +1,7 @@
 use crate::agent::ModelInfo;
 use crate::bridge::ApprovalRequest;
 use crate::dashboard::{DashboardEvent, DashboardState};
-use crate::db::{MemoryEntry, MessageRecord, SkillRecord};
+use crate::db::{MessageRecord, SkillRecord};
 use crate::github::sync::{
     list_synced_items, list_synced_repos_summary, sync_repo_to_db, sync_repo_to_discord,
     DiscordSyncRequest, DiscordSyncResult, GitHubSyncItem, GitHubSyncRepoSummary,
@@ -97,131 +97,6 @@ pub async fn get_session_messages(
             messages,
         })
         .into_response(),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct MemoryQuery {
-    pub q: Option<String>,
-    pub scope: Option<String>,
-    pub limit: Option<u32>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct MemoryListResponse {
-    pub entries: Vec<MemoryEntry>,
-}
-
-pub async fn list_or_search_memory(
-    State(state): State<DashboardState>,
-    Query(query): Query<MemoryQuery>,
-) -> Response {
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let scope = query
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let q = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-    let res = if let Some(q_str) = q {
-        state
-            .app_state
-            .db
-            .search_memories(q_str, scope, limit)
-            .await
-    } else {
-        state.app_state.db.list_memories(scope, limit).await
-    };
-
-    match res {
-        Ok(entries) => Json(MemoryListResponse { entries }).into_response(),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateMemoryRequest {
-    pub scope: Option<String>,
-    pub title: String,
-    pub content: String,
-    pub tags: Option<String>,
-    pub source: Option<String>,
-}
-
-pub async fn create_memory(
-    State(state): State<DashboardState>,
-    Json(body): Json<CreateMemoryRequest>,
-) -> Response {
-    let scope = body
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("global");
-    let title = body.title.trim();
-    let content = body.content.trim();
-    if title.is_empty() || content.is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "Both 'title' and 'content' are required",
-        );
-    }
-    let tags = body.tags.as_deref().unwrap_or("");
-    let source = body.source.as_deref().unwrap_or("dashboard");
-
-    match state
-        .app_state
-        .db
-        .insert_memory(scope, title, content, tags, source)
-        .await
-    {
-        Ok(id) => match state.app_state.db.get_memory(id).await {
-            Ok(Some(entry)) => (StatusCode::CREATED, Json(entry)).into_response(),
-            _ => (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response(),
-        },
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UpdateMemoryRequest {
-    pub title: String,
-    pub content: String,
-    pub tags: Option<String>,
-}
-
-pub async fn update_memory(
-    State(state): State<DashboardState>,
-    Path(id): Path<i64>,
-    Json(body): Json<UpdateMemoryRequest>,
-) -> Response {
-    let title = body.title.trim();
-    let content = body.content.trim();
-    if title.is_empty() || content.is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "Both 'title' and 'content' are required",
-        );
-    }
-    let tags = body.tags.as_deref().unwrap_or("");
-    match state
-        .app_state
-        .db
-        .update_memory(id, title, content, tags)
-        .await
-    {
-        Ok(true) => Json(serde_json::json!({ "updated": true, "id": id })).into_response(),
-        Ok(false) => api_error(StatusCode::NOT_FOUND, format!("Memory {} not found", id)),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-pub async fn delete_memory(State(state): State<DashboardState>, Path(id): Path<i64>) -> Response {
-    match state.app_state.db.delete_memory(id).await {
-        Ok(true) => Json(serde_json::json!({ "deleted": true, "id": id })).into_response(),
-        Ok(false) => api_error(StatusCode::NOT_FOUND, format!("Memory {} not found", id)),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

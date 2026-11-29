@@ -4,7 +4,6 @@ pub mod help;
 pub mod interrupt;
 pub mod magpie;
 pub mod mcp;
-pub mod memory;
 pub mod model;
 pub mod open;
 pub mod resume;

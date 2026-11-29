@@ -96,41 +96,6 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_channel_time ON messages(channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, created_at DESC);
 
-CREATE TABLE IF NOT EXISTS memory_entries (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    scope       TEXT NOT NULL,
-    title       TEXT NOT NULL,
-    content     TEXT NOT NULL,
-    tags        TEXT NOT NULL DEFAULT '',
-    source      TEXT NOT NULL DEFAULT 'user',
-    created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-    title,
-    content,
-    tags,
-    content='memory_entries',
-    content_rowid='id',
-    tokenize='porter unicode61'
-);
-
-CREATE TRIGGER IF NOT EXISTS memory_entries_ai AFTER INSERT ON memory_entries BEGIN
-    INSERT INTO memory_fts(rowid, title, content, tags)
-    VALUES (new.id, new.title, new.content, new.tags);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_entries_ad AFTER DELETE ON memory_entries BEGIN
-    INSERT INTO memory_fts(memory_fts, rowid, title, content, tags)
-    VALUES ('delete', old.id, old.title, old.content, old.tags);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_entries_au AFTER UPDATE ON memory_entries BEGIN
-    INSERT INTO memory_fts(memory_fts, rowid, title, content, tags)
-    VALUES ('delete', old.id, old.title, old.content, old.tags);
-    INSERT INTO memory_fts(rowid, title, content, tags)
-    VALUES (new.id, new.title, new.content, new.tags);
-END;
-
 CREATE TABLE IF NOT EXISTS skills (
     name            TEXT PRIMARY KEY,
     path            TEXT NOT NULL,

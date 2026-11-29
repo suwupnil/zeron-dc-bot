@@ -110,32 +110,6 @@ pub struct CreateScheduledEventParams {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct MemorySearchParams {
-    /// Search query string (FTS5 BM25 ranked; empty lists recent memories).
-    pub query: String,
-    /// Optional scope filter (e.g., "global", "channel:123", "project:...").
-    pub scope: Option<String>,
-    /// Maximum results to return (default: 10).
-    pub limit: Option<u32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct MemoryUpsertParams {
-    /// Existing memory ID to update; omit to insert a new memory entry.
-    pub id: Option<i64>,
-    /// Memory scope (default: "global").
-    pub scope: Option<String>,
-    /// Memory title.
-    pub title: String,
-    /// Memory body content.
-    pub content: String,
-    /// Comma-separated tags (optional).
-    pub tags: Option<String>,
-    /// Source identifier (default: "mcp").
-    pub source: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SkillsListParams {
     /// Optional FTS5 search query to filter indexed skills.
     pub query: Option<String>,

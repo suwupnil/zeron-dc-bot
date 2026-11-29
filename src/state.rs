@@ -134,6 +134,10 @@ impl AppState {
             .with_default_model(config.default_model.clone())
             .with_approval_timeout(Duration::from_secs(config.approval_timeout_secs))
             .with_dashboard_events(dashboard_events.clone());
+        if let Some(ref memory_mcp_url) = config.magpie_memory_mcp_url {
+            rig_backend = rig_backend
+                .with_mcp_endpoint(memory_mcp_url.clone(), config.magpie_gateway_key.clone());
+        }
         if !config.discord_token.trim().is_empty() {
             rig_backend = rig_backend
                 .with_http(Arc::new(serenity::http::Http::new(&config.discord_token)))

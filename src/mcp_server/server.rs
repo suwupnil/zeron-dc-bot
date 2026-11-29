@@ -511,51 +511,6 @@ impl DiscordControlServer {
         }))
     }
 
-    #[tool(description = "Search persistent FTS5 memories scoped by channel, project, or global.")]
-    async fn memory_search(
-        &self,
-        Parameters(params): Parameters<MemorySearchParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let entries = self
-            .db
-            .search_memories(
-                &params.query,
-                params.scope.as_deref(),
-                params.limit.unwrap_or(10),
-            )
-            .await
-            .map_err(|e| McpError::internal_error(format!("Database error: {e}"), None))?;
-
-        Self::ok_json(json!({ "memories": entries }))
-    }
-
-    #[tool(
-        description = "Insert a new memory entry or update an existing one by ID in SQLite FTS5."
-    )]
-    async fn memory_upsert(
-        &self,
-        Parameters(params): Parameters<MemoryUpsertParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let tags = params.tags.as_deref().unwrap_or("");
-        if let Some(id) = params.id {
-            let updated = self
-                .db
-                .update_memory(id, &params.title, &params.content, tags)
-                .await
-                .map_err(|e| McpError::internal_error(format!("Database error: {e}"), None))?;
-            Self::ok_json(json!({ "id": id, "updated": updated }))
-        } else {
-            let scope = params.scope.as_deref().unwrap_or("global");
-            let source = params.source.as_deref().unwrap_or("mcp");
-            let id = self
-                .db
-                .insert_memory(scope, &params.title, &params.content, tags, source)
-                .await
-                .map_err(|e| McpError::internal_error(format!("Database error: {e}"), None))?;
-            Self::ok_json(json!({ "id": id, "created": true }))
-        }
-    }
-
     #[tool(description = "List or FTS5-search indexed SKILL.md skills.")]
     async fn skills_list(
         &self,
@@ -956,7 +911,7 @@ impl ServerHandler for DiscordControlServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Discord Server Control, FTS5 Memory/Skills, Modal Input, and Two-Tier Approval Gate MCP Server.",
+                "Discord Server Control, FTS5 Skills, Modal Input, and Two-Tier Approval Gate MCP Server.",
             )
     }
 }

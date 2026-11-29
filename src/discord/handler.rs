@@ -2,8 +2,8 @@ use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
 use crate::dashboard::DashboardEvent;
 use crate::db::NewMessage;
 use crate::discord::commands::{
-    close, effort, help, interrupt, magpie, mcp, memory, model, open, resume, skills, spawn,
-    status, terminal,
+    close, effort, help, interrupt, magpie, mcp, model, open, resume, skills, spawn, status,
+    terminal,
 };
 use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
@@ -126,7 +126,6 @@ impl EventHandler for Handler {
             magpie::register(),
             terminal::register(),
             open::register(),
-            memory::register(),
             status::register(),
             interrupt::register(),
             help::register(),
@@ -278,17 +277,10 @@ impl EventHandler for Handler {
                 );
                 let start_time = std::time::Instant::now();
 
-                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open, /memory if no zeron session is linked
+                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open if no zeron session is linked
                 let requires_session = !matches!(
                     cmd_name,
-                    "spawn"
-                        | "resume"
-                        | "help"
-                        | "magpie"
-                        | "terminal"
-                        | "launch"
-                        | "open"
-                        | "memory"
+                    "spawn" | "resume" | "help" | "magpie" | "terminal" | "launch" | "open"
                 );
                 if requires_session {
                     let channel_id = command.channel_id.get();
@@ -324,7 +316,6 @@ impl EventHandler for Handler {
                     "magpie" => magpie::run(&ctx, &command, &self.state).await,
                     "terminal" | "launch" => terminal::run(&ctx, &command, &self.state).await,
                     "open" => open::run(&ctx, &command, &self.state).await,
-                    "memory" => memory::run(&ctx, &command, &self.state).await,
                     "status" => status::run(&ctx, &command, &self.state).await,
                     "interrupt" => interrupt::run(&ctx, &command, &self.state).await,
                     "help" => help::run(&ctx, &command).await,

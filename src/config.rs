@@ -35,6 +35,7 @@ pub struct Config {
     pub tesseract_path: String,
     pub magpie_gateway_url: String,
     pub magpie_gateway_key: Option<String>,
+    pub magpie_memory_mcp_url: Option<String>,
     pub sqlite_db_path: PathBuf,
     pub internal_http_bind: String,
     pub mcp_auth_token: String,
@@ -79,6 +80,7 @@ impl Default for Config {
             tesseract_path: "tesseract".to_string(),
             magpie_gateway_url: "http://127.0.0.1:3425/v1".to_string(),
             magpie_gateway_key: None,
+            magpie_memory_mcp_url: None,
             sqlite_db_path: PathBuf::from("./zeron.db"),
             internal_http_bind: "127.0.0.1:7690".to_string(),
             mcp_auth_token: "test-mcp-token".to_string(),
@@ -118,7 +120,10 @@ impl Config {
         let default_harness =
             std::env::var("DEFAULT_HARNESS").unwrap_or_else(|_| "rig".to_string());
 
-        let default_model = std::env::var("DEFAULT_MODEL").ok();
+        let magpie_agent_cfg = crate::agent::MagpieAgentConfig::load_default();
+
+        let default_model = non_empty_env("DEFAULT_MODEL")
+            .or_else(|| magpie_agent_cfg.as_ref().and_then(|c| c.model.clone()));
 
         let default_project_dir = std::env::var("DEFAULT_PROJECT_DIR")
             .map(|s| {
@@ -210,10 +215,31 @@ impl Config {
         let magpie_gateway_url = non_empty_env("MAGPIE_GATEWAY_URL")
             .map(|u| normalize_magpie_gateway_url(&u))
             .or_else(|| non_empty_env("MAGPIE_ADDR").map(|a| normalize_magpie_gateway_url(&a)))
+            .or_else(|| {
+                magpie_agent_cfg
+                    .as_ref()
+                    .and_then(|c| c.gateway_url.as_deref())
+                    .map(normalize_magpie_gateway_url)
+            })
             .or_else(discover_magpie_gateway_url)
             .unwrap_or_else(|| "http://127.0.0.1:3425/v1".to_string());
 
-        let magpie_gateway_key = non_empty_env("MAGPIE_GATEWAY_KEY");
+        let magpie_gateway_key = non_empty_env("MAGPIE_GATEWAY_KEY")
+            .or_else(|| magpie_agent_cfg.and_then(|c| c.gateway_key));
+
+        let magpie_memory_mcp_url = match non_empty_env("MAGPIE_MEMORY_MCP_URL") {
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "none" | "off" | "disabled") => {
+                None
+            }
+            Some(v) => Some(v),
+            None => {
+                let origin = magpie_gateway_url
+                    .trim_end_matches('/')
+                    .strip_suffix("/v1")
+                    .unwrap_or(magpie_gateway_url.trim_end_matches('/'));
+                Some(format!("{}/mcp/magpie/memory", origin))
+            }
+        };
 
         let sqlite_db_path = non_empty_env("SQLITE_DB_PATH")
             .map(|s| {
@@ -274,6 +300,7 @@ impl Config {
             tesseract_path,
             magpie_gateway_url,
             magpie_gateway_key,
+            magpie_memory_mcp_url,
             sqlite_db_path,
             internal_http_bind,
             mcp_auth_token,
