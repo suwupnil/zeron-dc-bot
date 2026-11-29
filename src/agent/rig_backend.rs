@@ -340,28 +340,38 @@ impl RigNativeBackend {
         workspace_root: &std::path::Path,
         has_workspace: bool,
     ) -> String {
+        let discord_context = match session.guild_id {
+            Some(gid) => format!(
+                "Discord Guild ID: {}\nDiscord Channel ID: {}",
+                gid, session.channel_id
+            ),
+            None => format!("Discord Channel ID: {}", session.channel_id),
+        };
         let base_prompt = if has_workspace {
             format!(
                 "You are Zeron, a native Rust AI engineering assistant running inside Discord.\n\
                  Workspace directory: {}\n\
                  Session ID: {}\n\
+                 {}\n\
                  Guidelines:\n\
                  - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
-                 - write_file, edit_file, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
+                 - write_file, edit_file, workspace_organise, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
                  - Use memory_search and memory_save to recall or store durable facts.\n\
                  - Use skill_read when you need the full SKILL.md instructions for an available skill.",
                 workspace_root.display(),
-                session.chat_id
+                session.chat_id,
+                discord_context
             )
         } else {
             format!(
                 "You are Zeron, a helpful AI assistant running inside Discord.\n\
                  Session ID: {}\n\
+                 {}\n\
                  Guidelines:\n\
                  - Respond naturally and concisely.\n\
                  - Use memory_search and memory_save when asked to recall or store durable facts.\n\
                  - Use skill_read when you need instructions for an available skill.",
-                session.chat_id
+                session.chat_id, discord_context
             )
         };
         let mut sections = vec![base_prompt];
@@ -425,12 +435,27 @@ impl RigNativeBackend {
     }
 
     async fn connect_mcp_tools(&self) -> Vec<rig_core::tool::DynamicTool> {
+        const NATIVE_TOOL_NAMES: &[&str] = &[
+            "read_file",
+            "list_dir",
+            "grep",
+            "write_file",
+            "edit_file",
+            "workspace_organise",
+            "shell_exec",
+            "memory_search",
+            "memory_save",
+            "skill_read",
+        ];
         let mut dynamic_tools = Vec::new();
         for endpoint in &self.mcp_endpoints {
             match connect_streamable_http_mcp(endpoint).await {
                 Ok(conn) => match conn.tools().await {
                     Ok(mcp_tools) => {
                         for t in mcp_tools {
+                            if NATIVE_TOOL_NAMES.contains(&t.name()) {
+                                continue;
+                            }
                             if let Ok(dt) = rig_core::tool::DynamicTool::try_from(t) {
                                 dynamic_tools.push(dt);
                             }
