@@ -583,6 +583,122 @@ impl Tool for EditFileTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// workspace_organise (Gated)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileMove {
+    /// Source path relative to workspace root.
+    pub from: String,
+    /// Destination path relative to workspace root.
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WorkspaceOrganiseArgs {
+    /// List of file moves to perform inside the workspace.
+    pub moves: Vec<FileMove>,
+    /// If true, validate paths and return a dry-run preview without moving files.
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Clone)]
+pub struct WorkspaceOrganiseTool {
+    ctx: ToolExecutionContext,
+}
+
+impl WorkspaceOrganiseTool {
+    pub fn new(ctx: ToolExecutionContext) -> Self {
+        Self { ctx }
+    }
+}
+
+impl Tool for WorkspaceOrganiseTool {
+    const NAME: &'static str = "workspace_organise";
+    type Args = WorkspaceOrganiseArgs;
+    type Output = String;
+    type Error = WorkspaceToolError;
+
+    fn description(&self) -> String {
+        "Reorganize files within the workspace by moving them to new paths (supports dry_run preview; requires interactive approval to apply)."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        schema_for_args::<Self::Args>()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        destructive_annotations()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        if args.moves.is_empty() {
+            return Err(WorkspaceToolError::InvalidPath(
+                "moves list cannot be empty".to_string(),
+            ));
+        }
+        if args.moves.len() > 50 {
+            return Err(WorkspaceToolError::InvalidPath(
+                "At most 50 file moves per workspace_organise call".to_string(),
+            ));
+        }
+
+        let mut resolved = Vec::with_capacity(args.moves.len());
+        let mut preview_lines = Vec::with_capacity(args.moves.len());
+        for mv in &args.moves {
+            let src = resolve_scoped_path(&self.ctx.workspace_root, &mv.from, true)?;
+            let dst = resolve_scoped_path(&self.ctx.workspace_root, &mv.to, false)?;
+            preview_lines.push(format!("`{}` -> `{}`", mv.from, mv.to));
+            resolved.push((src, dst));
+        }
+
+        let plan = preview_lines.join("\n");
+        if args.dry_run.unwrap_or(false) {
+            return Ok(format!(
+                "Dry-run preview ({} move(s)):\n{}",
+                resolved.len(),
+                plan
+            ));
+        }
+
+        request_gated_approval(
+            &self.ctx,
+            Self::NAME,
+            &format!("Organise {} file(s) in workspace", resolved.len()),
+            Some(plan.clone()),
+        )
+        .await?;
+
+        for (src, dst) in &resolved {
+            if let Some(parent) = dst.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    WorkspaceToolError::Execution(format!(
+                        "Failed to create parent dir '{}': {}",
+                        parent.display(),
+                        e
+                    ))
+                })?;
+            }
+            tokio::fs::rename(src, dst).await.map_err(|e| {
+                WorkspaceToolError::Execution(format!(
+                    "Failed to move '{}' -> '{}': {}",
+                    src.display(),
+                    dst.display(),
+                    e
+                ))
+            })?;
+        }
+
+        Ok(format!("Organised {} file(s):\n{}", resolved.len(), plan))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

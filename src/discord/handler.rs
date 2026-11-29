@@ -405,8 +405,11 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
-        // Ignore messages sent by bots
-        if msg.author.bot {
+        // Ignore messages sent by bots, unless allowed by the modular bot-tester harness
+        if msg.author.bot && !crate::test_harness::should_allow_bot_message(&ctx, &msg).await {
+            return;
+        }
+        if crate::test_harness::try_handle_command(&ctx, &msg, &self.state).await {
             return;
         }
 
@@ -653,13 +656,86 @@ impl EventHandler for Handler {
             assembled_prompt.clone()
         };
 
-        // Send through BackendRouter and forward streaming events to Dashboard
+        // Send through BackendRouter and forward streaming events to Dashboard + throttled Discord progress card
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
         let dash_tx = self.state.dashboard_events.clone();
+        let progress_http = ctx.http.clone();
+        let progress_channel = msg.channel_id;
         let forward_handle = tokio::spawn(async move {
-            while let Some(event) = event_rx.recv().await {
-                let _ = dash_tx.send(DashboardEvent::AgentEvent { channel_id, event });
+            use crate::agent::AgentEvent;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1200));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut status_msg_id: Option<serenity::all::MessageId> = None;
+            let mut phase = "Thinking...".to_string();
+            let mut tool_log: Vec<String> = Vec::new();
+            let mut dirty = false;
+            let started = std::time::Instant::now();
+
+            loop {
+                tokio::select! {
+                    maybe_ev = event_rx.recv() => {
+                        let Some(event) = maybe_ev else { break; };
+                        match &event {
+                            AgentEvent::ReasoningDelta(_) => {
+                                if phase != "Reasoning..." {
+                                    phase = "Reasoning...".to_string();
+                                    dirty = true;
+                                }
+                            }
+                            AgentEvent::TextDelta(_) => {
+                                if phase != "Drafting reply..." {
+                                    phase = "Drafting reply...".to_string();
+                                    dirty = true;
+                                }
+                            }
+                            AgentEvent::ToolCallStarted { name, args_preview, .. } => {
+                                let preview: String = args_preview.chars().take(60).collect();
+                                phase = format!("Running `{}`", name);
+                                tool_log.push(format!("⏳ `{}` {}", name, preview));
+                                if tool_log.len() > 5 {
+                                    tool_log.remove(0);
+                                }
+                                dirty = true;
+                            }
+                            AgentEvent::ToolCallFinished { name, ok, .. } => {
+                                let icon = if *ok { "✅" } else { "❌" };
+                                tool_log.push(format!("{} `{}`", icon, name));
+                                if tool_log.len() > 5 {
+                                    tool_log.remove(0);
+                                }
+                                dirty = true;
+                            }
+                            AgentEvent::StatusNote(note) => {
+                                phase = note.clone();
+                                dirty = true;
+                            }
+                        }
+                        let _ = dash_tx.send(DashboardEvent::AgentEvent { channel_id, event });
+                    }
+                    _ = ticker.tick(), if dirty => {
+                        dirty = false;
+                        let elapsed = started.elapsed().as_secs();
+                        let body = if tool_log.is_empty() {
+                            format!("**{}** ({}s)", phase, elapsed)
+                        } else {
+                            format!("**{}** ({}s)\n{}", phase, elapsed, tool_log.join("\n"))
+                        };
+                        let builder = serenity::all::CreateMessage::new().content(&body);
+                        match status_msg_id {
+                            None => {
+                                if let Ok(sent) = progress_channel.send_message(&progress_http, builder).await {
+                                    status_msg_id = Some(sent.id);
+                                }
+                            }
+                            Some(mid) => {
+                                let edit = serenity::all::EditMessage::new().content(&body);
+                                let _ = progress_channel.edit_message(&progress_http, mid, edit).await;
+                            }
+                        }
+                    }
+                }
             }
+            status_msg_id
         });
 
         let send_res = self
@@ -668,7 +744,10 @@ impl EventHandler for Handler {
             .send_turn(&session, &formatted_user_msg, event_tx)
             .await;
 
-        let _ = forward_handle.await;
+        let progress_msg_id = forward_handle.await.ok().flatten();
+        if let Some(mid) = progress_msg_id {
+            let _ = msg.channel_id.delete_message(&ctx.http, mid).await;
+        }
         drop(typing);
 
         match send_res {

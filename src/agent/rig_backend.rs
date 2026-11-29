@@ -21,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::agent::tools::fs::{EditFileTool, GrepTool, ListDirTool, ReadFileTool, WriteFileTool};
+use crate::agent::tools::fs::{
+    EditFileTool, GrepTool, ListDirTool, ReadFileTool, WorkspaceOrganiseTool, WriteFileTool,
+};
 use crate::agent::tools::memory_tools::{MemorySaveTool, MemorySearchTool, SkillReadTool};
 use crate::agent::tools::shell::ShellExecTool;
 use crate::agent::tools::{ApprovalHook, ToolExecutionContext};
@@ -598,6 +600,7 @@ impl AgentBackend for RigNativeBackend {
                 .tool(GrepTool::new(tool_ctx.clone()))
                 .tool(WriteFileTool::new(tool_ctx.clone()))
                 .tool(EditFileTool::new(tool_ctx.clone()))
+                .tool(WorkspaceOrganiseTool::new(tool_ctx.clone()))
                 .tool(ShellExecTool::new(tool_ctx.clone()));
         }
 

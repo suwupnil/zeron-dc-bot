@@ -10,6 +10,7 @@ pub mod github;
 pub mod mcp_server;
 pub mod media;
 pub mod state;
+pub mod test_harness;
 
 pub use config::Config;
 pub use db::DbStore;
