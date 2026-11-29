@@ -675,6 +675,12 @@ impl AgentBackend for RigNativeBackend {
                                 .await;
                         }
                         MultiTurnStreamItem::ToolResult { tool_result } => {
+                            if !reasoning_buf.is_empty() && !reasoning_buf.ends_with('\n') {
+                                reasoning_buf.push_str("\n\n");
+                            }
+                            if !reply_buf.is_empty() && !reply_buf.ends_with('\n') {
+                                reply_buf.push_str("\n\n");
+                            }
                             let call_id = tool_result.call.to_string();
                             let name = tool_result.name.to_string();
                             let ok = !tool_result.is_error;

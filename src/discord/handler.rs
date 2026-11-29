@@ -795,15 +795,22 @@ impl EventHandler for Handler {
                 let mut full_output = String::new();
                 if is_spawn_origin {
                     if let Some(ref reasoning) = reasoning_opt {
+                        let mut last_blank = false;
                         for line in reasoning.lines() {
                             let l = line.trim();
                             if l.is_empty() {
-                                full_output.push_str("-# \n");
+                                if !last_blank && !full_output.is_empty() {
+                                    full_output.push('\n');
+                                    last_blank = true;
+                                }
                             } else {
                                 full_output.push_str(&format!("-# {}\n", l));
+                                last_blank = false;
                             }
                         }
-                        full_output.push('\n');
+                        if !full_output.ends_with("\n\n") {
+                            full_output.push('\n');
+                        }
                     }
                 }
                 full_output.push_str(&reply_text);
