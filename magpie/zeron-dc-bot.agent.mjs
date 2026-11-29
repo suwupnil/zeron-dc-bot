@@ -9,7 +9,6 @@ export const agent = {
   format: "json",
   model: "model",
 };
-/
 export function connect({ gateway, model, models }) {
   return {
     gatewayUrl: gateway.v1,
