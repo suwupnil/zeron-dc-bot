@@ -44,7 +44,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         Some(s) if !s.is_closed => state.set_effort(channel_id, level_name).await?,
         _ => {
             let edit = EditInteractionResponse::new().content(
-                "❌ No active Zeron session found for this channel.\n\
+                "❌ No active Sidnorez session found for this channel.\n\
                  Use `/spawn <directory>` to spawn a project session or tag the bot to start a conversation.",
             );
             command.edit_response(&ctx.http, edit).await?;

@@ -2,7 +2,7 @@ pub mod ocr;
 pub mod prompt;
 pub mod transcribe;
 
-pub use prompt::build_zeron_prompt;
+pub use prompt::build_sidnorez_prompt;
 
 use crate::config::Config;
 use crate::error::{BotError, BotResult};

@@ -1,14 +1,15 @@
-// Magpie Agent Plugin for zeron-dc-bot
-// Install with: magpie plugin add ./magpie/zeron-dc-bot.agent.mjs
+// Magpie Agent Plugin for Sidnorez
+// Install with: magpie plugin add ./magpie/sidnorez.agent.mjs
 
 export const agent = {
-  id: "zeron-dc-bot",
-  name: "Zeron Discord Bot",
-  aliases: ["zeron-bot", "jaadu"],
-  config: "~/.config/zeron-dc-bot/magpie.json",
+  id: "sidnorez",
+  name: "Sidnorez",
+  aliases: ["sidnorez-bot", "jaadu"],
+  config: "~/.config/sidnorez/magpie.json",
   format: "json",
   model: "model",
 };
+
 export function connect({ gateway, model, models }) {
   return {
     gatewayUrl: gateway.v1,

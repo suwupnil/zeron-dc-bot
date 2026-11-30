@@ -127,7 +127,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     let _ = topic::update_channel_topic(ctx, channel_id, state).await;
 
     let resp_text = format!(
-        "🚀 **Zeron Session Spawned**\n\
+        "🚀 **Sidnorez Session Spawned**\n\
          - **Session ID:** `{}`\n\
          - **Directory:** `{}`\n\
          - **Active Model:** `{}`\n\

@@ -54,13 +54,7 @@ pub(crate) fn upsert_session_tx(
     session: &SessionData,
     backend_override: Option<&str>,
 ) -> BotResult<()> {
-    let backend = backend_override.unwrap_or_else(|| {
-        if session.harness == "rig" {
-            "rig"
-        } else {
-            "zeron"
-        }
-    });
+    let backend = backend_override.unwrap_or("rig");
 
     tx.execute(
         "

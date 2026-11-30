@@ -1,8 +1,8 @@
-use zeron_dc_bot::discord::formatter::MessageChunker;
+use sidnorez::discord::formatter::MessageChunker;
 
 #[test]
 fn test_short_message_remains_single_chunk() {
-    let msg = "Hello from Zeron bot!";
+    let msg = "Hello from Sidnorez bot!";
     let chunks = MessageChunker::split_message(msg, 2000);
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0], msg);

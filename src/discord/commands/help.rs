@@ -2,16 +2,16 @@ use crate::error::BotResult;
 use serenity::all::{CommandInteraction, Context, CreateCommand, EditInteractionResponse};
 
 pub fn register() -> CreateCommand {
-    CreateCommand::new("help").description("Learn how to use the Zeron Discord Bridge Bot")
+    CreateCommand::new("help").description("Learn how to use Sidnorez")
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> BotResult<()> {
     command.defer_ephemeral(&ctx.http).await?;
 
     let help_text = "\
-### 🚀 Zeron Discord Bridge Bot
+### 🚀 Sidnorez Discord AI Assistant
 
-Connect your Discord channels and threads to your local **Zeron** coding agents.
+Connect your Discord channels and threads to **Sidnorez** AI workspaces.
 
 ---
 #### 🛠️ Slash Commands
@@ -24,7 +24,7 @@ Connect your Discord channels and threads to your local **Zeron** coding agents.
 - `/mcp`: Ephemeral list of configured MCP servers and tools.
 - `/magpie`: Launch the Magpie Web UI Activity (or configure embedded activity link).
 - `/terminal`: Open a VM terminal session in Discord (Activity).
-- `/open`: Open the Zeron Control Dashboard in Discord (Activity).
+- `/open`: Open the Sidnorez Control Dashboard in Discord (Activity).
 - `/status`: Inspect active chat session, origin, model, effort, directory, and monitoring state.
 - `/interrupt`: Stop a running agent turn immediately.
 - `/help`: Show this guide.

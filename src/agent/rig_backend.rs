@@ -59,7 +59,7 @@ struct MagpieHttpTransport {
 impl MagpieHttpTransport {
     fn new(extra_headers: HeaderMap) -> Self {
         let client = reqwest::Client::builder()
-            .user_agent("zeron-dc-bot-v2/1.0")
+            .user_agent("sidnorez/1.0")
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(180))
             .build()
@@ -351,7 +351,7 @@ impl RigNativeBackend {
         };
         let base_prompt = if has_workspace {
             format!(
-                "You are Zeron, a native Rust AI engineering assistant running inside Discord.\n\
+                "You are Sidnorez, a native Rust AI engineering assistant running inside Discord.\n\
                  Workspace directory: {}\n\
                  Session ID: {}\n\
                  {}\n\
@@ -367,7 +367,7 @@ impl RigNativeBackend {
             )
         } else {
             format!(
-                "You are Zeron, a helpful AI assistant running inside Discord.\n\
+                "You are Sidnorez, a helpful AI assistant running inside Discord.\n\
                  Session ID: {}\n\
                  {}\n\
                  Guidelines:\n\
@@ -379,6 +379,36 @@ impl RigNativeBackend {
             )
         };
         let mut sections = vec![base_prompt];
+
+        // Multi-user Discord environment & participant roster
+        let mut discord_env = String::from(
+            "## Discord Environment & Participants\n\
+             You are participating in a multi-user Discord group chat. Multiple users can speak in the same channel.\n\
+             Each message includes the sender's display name, `@username`, and fixed Discord `user_id`. Track speakers by their `user_id` even if they change nicknames or usernames.",
+        );
+        if let Some(gid) = session.guild_id {
+            if let Ok(Some(ginfo)) = self.db.get_guild_info(gid).await {
+                discord_env.push_str(&format!(
+                    "\n- **Server:** {} (ID: {}, Owner ID: {})",
+                    ginfo.name, ginfo.guild_id, ginfo.owner_id
+                ));
+                if let Some(ref desc) = ginfo.description {
+                    if !desc.trim().is_empty() {
+                        discord_env
+                            .push_str(&format!("\n- **Server Description:** {}", desc.trim()));
+                    }
+                }
+            }
+            if let Ok(members) = self.db.list_guild_members(gid).await {
+                if !members.is_empty() {
+                    discord_env.push_str("\n- **Known Server / Channel Members:**");
+                    for m in members.iter().take(40) {
+                        discord_env.push_str(&format!("\n  - {}", m.format_identity()));
+                    }
+                }
+            }
+        }
+        sections.push(discord_env);
 
         if let Some(ref handoff) = session.handoff_context {
             if !handoff.trim().is_empty() {
@@ -479,7 +509,7 @@ async fn connect_streamable_http_mcp(
         cfg = cfg.auth_header(token.clone());
     }
     let transport = StreamableHttpClientTransport::from_config(cfg);
-    let client = rig_rmcp::client_config("zeron-dc-bot", "2.0.0")
+    let client = rig_rmcp::client_config("sidnorez", "2.0.0")
         .serve(transport)
         .await
         .map_err(|e| e.to_string())?;
@@ -601,7 +631,7 @@ impl AgentBackend for RigNativeBackend {
         }
 
         let mut builder = AgentBuilder::new(model)
-            .name("zeron-rig-agent")
+            .name("sidnorez-agent")
             .preamble(preamble)
             .default_max_turns(DEFAULT_MAX_AGENT_TURNS);
 
@@ -1012,7 +1042,7 @@ mod tests {
         assert_eq!(headers.len(), 2);
         assert_eq!(
             headers[0].get("x-magpie-caller-agent").map(String::as_str),
-            Some("zeron-dc-bot-v2")
+            Some("sidnorez")
         );
         assert_eq!(
             headers[0].get("x-magpie-session").map(String::as_str),

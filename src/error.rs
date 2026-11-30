@@ -35,7 +35,7 @@ pub enum BotError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("Timeout waiting for Zeron response")]
+    #[error("Timeout waiting for Sidnorez response")]
     Timeout,
 
     #[error("Other error: {0}")]

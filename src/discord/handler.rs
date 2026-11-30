@@ -8,12 +8,12 @@ use crate::discord::commands::{
 use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
 use crate::discord::topic;
-use crate::state::{AppState, SessionOrigin};
+use crate::state::{AppState, MissedMessage, SessionOrigin};
 use serenity::all::{
     ActionRowComponent, ActivityData, Channel, ChannelType, ComponentInteraction, Context,
     CreateActionRow, CreateInputText, CreateInteractionResponse, CreateInteractionResponseMessage,
-    CreateMessage, CreateModal, EventHandler, GuildChannel, GuildId, InputTextStyle, Interaction,
-    Message, ModalInteraction, Ready,
+    CreateMessage, CreateModal, CurrentUser, EventHandler, GetMessages, GuildChannel, GuildId,
+    GuildMemberUpdateEvent, InputTextStyle, Interaction, Member, Message, ModalInteraction, Ready,
 };
 use std::collections::HashMap;
 use tracing::{debug, error, info, warn};
@@ -105,6 +105,197 @@ impl Handler {
     }
 }
 
+fn format_author_label(msg: &Message) -> String {
+    let display = msg
+        .member
+        .as_ref()
+        .and_then(|m| m.nick.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            msg.author
+                .global_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(&msg.author.name);
+    format!(
+        "{} (@{}, id: {})",
+        display,
+        msg.author.name,
+        msg.author.id.get()
+    )
+}
+
+async fn sync_discord_identity(
+    ctx: &Context,
+    state: &AppState,
+    msg: &Message,
+    guild_channel: Option<&GuildChannel>,
+) {
+    let author_id = msg.author.id.get();
+    let _ = state
+        .db
+        .upsert_discord_user(
+            author_id,
+            &msg.author.name,
+            msg.author.global_name.as_deref(),
+            msg.author.bot,
+        )
+        .await;
+
+    // Also upsert any mentioned users
+    for u in &msg.mentions {
+        let _ = state
+            .db
+            .upsert_discord_user(u.id.get(), &u.name, u.global_name.as_deref(), u.bot)
+            .await;
+    }
+
+    if let Some(gid) = msg.guild_id {
+        let gid_u64 = gid.get();
+
+        struct CachedMemberSnapshot {
+            uid: u64,
+            uname: String,
+            gname_u: Option<String>,
+            is_bot: bool,
+            nick: Option<String>,
+            roles_str: String,
+        }
+
+        // Extract cached guild snapshot without holding CacheRef across await
+        let cached_snapshot = ctx.cache.guild(gid).map(|g| {
+            let role_map: HashMap<u64, String> = g
+                .roles
+                .iter()
+                .map(|(rid, role)| (rid.get(), role.name.clone()))
+                .collect();
+            let allowed_members: Vec<CachedMemberSnapshot> = g
+                .members
+                .values()
+                .filter(|member| {
+                    if let Some(gc) = guild_channel {
+                        g.user_permissions_in(gc, member).view_channel()
+                    } else {
+                        true
+                    }
+                })
+                .take(50)
+                .map(|member| {
+                    let roles_str = member
+                        .roles
+                        .iter()
+                        .filter_map(|rid| role_map.get(&rid.get()).cloned())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    CachedMemberSnapshot {
+                        uid: member.user.id.get(),
+                        uname: member.user.name.clone(),
+                        gname_u: member.user.global_name.clone(),
+                        is_bot: member.user.bot,
+                        nick: member.nick.clone(),
+                        roles_str,
+                    }
+                })
+                .collect();
+            (
+                g.name.clone(),
+                g.owner_id.get(),
+                g.description.clone(),
+                role_map,
+                allowed_members,
+            )
+        });
+
+        let owner_id =
+            if let Some((gname, owner_id, desc, role_map, allowed_members)) = cached_snapshot {
+                let _ = state
+                    .db
+                    .upsert_guild_info(gid_u64, &gname, owner_id, desc.as_deref())
+                    .await;
+
+                for m in allowed_members {
+                    let _ = state
+                        .db
+                        .upsert_discord_user(m.uid, &m.uname, m.gname_u.as_deref(), m.is_bot)
+                        .await;
+                    let _ = state
+                        .db
+                        .upsert_guild_member(
+                            gid_u64,
+                            m.uid,
+                            m.nick.as_deref(),
+                            &m.roles_str,
+                            m.uid == owner_id,
+                        )
+                        .await;
+                }
+
+                if let Some(ref member) = msg.member {
+                    let roles_str = member
+                        .roles
+                        .iter()
+                        .filter_map(|rid| role_map.get(&rid.get()).cloned())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = state
+                        .db
+                        .upsert_guild_member(
+                            gid_u64,
+                            author_id,
+                            member.nick.as_deref(),
+                            &roles_str,
+                            author_id == owner_id,
+                        )
+                        .await;
+                }
+                Some(owner_id)
+            } else if let Ok(pg) = gid.to_partial_guild(&ctx.http).await {
+                let owner_id = pg.owner_id.get();
+                let _ = state
+                    .db
+                    .upsert_guild_info(gid_u64, &pg.name, owner_id, pg.description.as_deref())
+                    .await;
+                if let Some(ref member) = msg.member {
+                    let roles_str = member
+                        .roles
+                        .iter()
+                        .filter_map(|rid| pg.roles.get(rid).map(|r| r.name.clone()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = state
+                        .db
+                        .upsert_guild_member(
+                            gid_u64,
+                            author_id,
+                            member.nick.as_deref(),
+                            &roles_str,
+                            author_id == owner_id,
+                        )
+                        .await;
+                }
+                Some(owner_id)
+            } else {
+                None
+            };
+
+        // Ensure server owner user record is populated even if owner wasn't in cache
+        if let Some(oid) = owner_id {
+            if let Ok(owner_user) = serenity::all::UserId::new(oid).to_user(&ctx.http).await {
+                let _ = state
+                    .db
+                    .upsert_discord_user(
+                        oid,
+                        &owner_user.name,
+                        owner_user.global_name.as_deref(),
+                        owner_user.bot,
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
 #[serenity::async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
@@ -113,7 +304,7 @@ impl EventHandler for Handler {
             ready.user.name, ready.user.id
         );
 
-        ctx.set_activity(Some(ActivityData::watching("Zeron AI sessions")));
+        ctx.set_activity(Some(ActivityData::watching("Sidnorez AI sessions")));
 
         let commands = vec![
             spawn::register(),
@@ -241,12 +432,12 @@ impl EventHandler for Handler {
         {
             Ok(session) => {
                 info!(
-                    "Forked Zeron side chat {} for thread '{}' (parent: {:?})",
+                    "Forked Sidnorez side chat {} for thread '{}' (parent: {:?})",
                     session.chat_id, thread.name, session.parent_chat_id
                 );
 
                 let intro = format!(
-                    "🧵 **Zeron Side Chat Initialized**\n\
+                    "🧵 **Sidnorez Side Chat Initialized**\n\
                      - **Side Chat ID:** `{}`\n\
                      - **Parent Chat ID:** `{}`\n\
                      - **Working Directory:** `{}`\n\
@@ -277,7 +468,7 @@ impl EventHandler for Handler {
                 );
                 let start_time = std::time::Instant::now();
 
-                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open if no zeron session is linked
+                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open if no session is linked
                 let requires_session = !matches!(
                     cmd_name,
                     "spawn" | "resume" | "help" | "magpie" | "terminal" | "launch" | "open"
@@ -291,7 +482,7 @@ impl EventHandler for Handler {
                     if !has_active_session {
                         let resp = serenity::all::CreateInteractionResponseMessage::new()
                             .content(
-                                "❌ No active Zeron session linked with this channel.\n\
+                                "❌ No active Sidnorez session linked with this channel.\n\
                                  Please use `/spawn <directory>` to start a new session or `/resume [session_id]` to resume one.",
                             )
                             .ephemeral(true);
@@ -469,6 +660,10 @@ impl EventHandler for Handler {
 
         // Check channel type
         let channel_info = msg.channel_id.to_channel(&ctx.http).await.ok();
+        let guild_channel_opt = match &channel_info {
+            Some(Channel::Guild(gc)) => Some(gc),
+            _ => None,
+        };
         let (channel_name, is_thread, parent_channel_id) = match &channel_info {
             Some(Channel::Guild(gc)) => {
                 let is_th = matches!(
@@ -482,6 +677,9 @@ impl EventHandler for Handler {
             _ => ("chat".to_string(), false, None),
         };
 
+        // Sync user identity, guild info, and channel-allowed members into SQLite
+        sync_discord_identity(&ctx, &self.state, &msg, guild_channel_opt).await;
+
         let existing_session = self.state.get_session(channel_id).await;
         let is_active = existing_session.as_ref().is_some_and(|s| !s.is_closed);
 
@@ -492,7 +690,7 @@ impl EventHandler for Handler {
                 // Spawns a casual archived session without any project.
                 let guild_id = msg.guild_id.map(|g| g.get());
                 info!(
-                    "Spawning casual Zeron session for channel #{} due to @tag mention",
+                    "Spawning casual Sidnorez session for channel #{} due to @tag mention",
                     channel_name
                 );
                 if let Err(e) = self
@@ -559,6 +757,39 @@ impl EventHandler for Handler {
                     "Decision model determined bot should not respond in channel {}",
                     channel_id
                 );
+                let missed_content = match (&text_content.is_empty(), &media_summary) {
+                    (false, Some(ms)) => format!("{} [{}]", text_content, ms),
+                    (false, None) => text_content,
+                    (true, Some(ms)) => format!("[{}]", ms),
+                    (true, None) => String::new(),
+                };
+                if !missed_content.is_empty() {
+                    let display = msg
+                        .member
+                        .as_ref()
+                        .and_then(|m| m.nick.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            msg.author
+                                .global_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .unwrap_or(&msg.author.name)
+                        .to_string();
+                    self.state
+                        .push_missed_message(
+                            channel_id,
+                            MissedMessage {
+                                author_name: display,
+                                username: msg.author.name.clone(),
+                                user_id: msg.author.id.get(),
+                                content: missed_content,
+                                timestamp: msg.timestamp.to_string(),
+                            },
+                        )
+                        .await;
+                }
                 return;
             }
         }
@@ -618,7 +849,7 @@ impl EventHandler for Handler {
         let typing = msg.channel_id.start_typing(&ctx.http);
 
         info!(
-            "Routing message from {} to Zeron session {} (origin: {:?}, kind: {}, attachments: {})",
+            "Routing message from {} to Sidnorez session {} (origin: {:?}, kind: {}, attachments: {})",
             msg.author.name,
             session.chat_id,
             session.origin,
@@ -626,11 +857,50 @@ impl EventHandler for Handler {
             attachments.len()
         );
 
-        let assembled_prompt = crate::media::prompt::build_zeron_prompt(
+        let author_label = format_author_label(&msg);
+        let mut assembled_prompt = crate::media::prompt::build_sidnorez_prompt(
             &clean_text_prompt,
             &attachments,
-            &msg.author.name,
+            &author_label,
         );
+
+        // Include reply-to context if the user is replying to another message
+        if let Some(ref ref_msg) = msg.referenced_message {
+            let ref_snippet: String = ref_msg.content.chars().take(180).collect();
+            if !ref_snippet.trim().is_empty() {
+                assembled_prompt = format!(
+                    "[Replying to {} (@{}, id: {}): \"{}\"]\n{}",
+                    ref_msg
+                        .author
+                        .global_name
+                        .as_deref()
+                        .unwrap_or(&ref_msg.author.name),
+                    ref_msg.author.name,
+                    ref_msg.author.id.get(),
+                    ref_snippet.trim(),
+                    assembled_prompt
+                );
+            }
+        }
+
+        // Prepend any messages that arrived while the decision model chose to stay silent
+        let missed = self.state.take_missed_messages(channel_id).await;
+        if !missed.is_empty() {
+            let missed_lines: Vec<String> = missed
+                .iter()
+                .map(|m| {
+                    format!(
+                        "- {} (@{}, id: {}): {}",
+                        m.author_name, m.username, m.user_id, m.content
+                    )
+                })
+                .collect();
+            assembled_prompt = format!(
+                "[Channel messages since your last reply (you stayed silent for these):]\n{}\n\n[Current message:]\n{}",
+                missed_lines.join("\n"),
+                assembled_prompt
+            );
+        }
 
         let formatted_user_msg = if let Some(handoff) = handoff_context_opt {
             // If the user recently switched models, inject the handoff context
@@ -750,7 +1020,7 @@ impl EventHandler for Handler {
                     .map(|r| r.trim().to_string())
                     .filter(|r| !r.is_empty());
 
-                // For Zeron MCP backend, fetch latest assistant reasoning/text if reasoning wasn't inline
+                // Fetch latest assistant reasoning/text if reasoning wasn't inline
                 if is_spawn_origin
                     && reasoning_opt.is_none()
                     && !session.harness.eq_ignore_ascii_case("rig")
@@ -815,6 +1085,19 @@ impl EventHandler for Handler {
                     serenity::all::MessageType::Regular | serenity::all::MessageType::InlineReply
                 );
 
+                // Only reply-reference the original message if newer messages have been posted after it in the channel.
+                // If it's the last message in the channel, send a normal message to avoid visual clutter.
+                let has_newer_messages = if can_reference {
+                    matches!(
+                        msg.channel_id
+                            .messages(&ctx.http, GetMessages::new().after(msg.id).limit(1))
+                            .await,
+                        Ok(list) if !list.is_empty()
+                    )
+                } else {
+                    false
+                };
+
                 let mut first_sent_msg_id: Option<u64> = None;
                 let chunks = MessageChunker::split_message(&full_output, 1950);
                 for (i, chunk) in chunks.iter().enumerate() {
@@ -822,7 +1105,7 @@ impl EventHandler for Handler {
                         continue;
                     }
                     let mut create_msg = CreateMessage::new().content(chunk);
-                    if i == 0 && can_reference {
+                    if i == 0 && can_reference && has_newer_messages {
                         create_msg = create_msg.reference_message(&msg);
                     }
                     match msg.channel_id.send_message(&ctx.http, create_msg).await {
@@ -885,7 +1168,7 @@ impl EventHandler for Handler {
                         channel_id,
                         chat_id: &session.chat_id,
                         role: "assistant",
-                        author_name: Some("Zeron"),
+                        author_name: Some("Sidnorez"),
                         content: persisted_reply,
                         reasoning: reasoning_opt.as_deref(),
                         tool_calls_json: tool_calls_json.as_deref(),
@@ -901,12 +1184,61 @@ impl EventHandler for Handler {
             Err(e) => {
                 error!("Agent send_turn error: {}", e);
                 let err_msg = format!(
-                    "⚠️ **Agent Error:** {}\nPlease verify your configured backend (Zeron or Magpie) is running.",
+                    "⚠️ **Agent Error:** {}\nPlease verify your Magpie gateway is running.",
                     e
                 );
                 let _ = msg.reply(&ctx.http, err_msg).await;
             }
         }
+    }
+
+    async fn guild_member_update(
+        &self,
+        ctx: Context,
+        _old_if_available: Option<Member>,
+        _new: Option<Member>,
+        event: GuildMemberUpdateEvent,
+    ) {
+        let uid = event.user.id.get();
+        let gid = event.guild_id.get();
+        let _ = self
+            .state
+            .db
+            .upsert_discord_user(
+                uid,
+                &event.user.name,
+                event.user.global_name.as_deref(),
+                event.user.bot,
+            )
+            .await;
+
+        let (roles_str, is_owner) = ctx
+            .cache
+            .guild(event.guild_id)
+            .map(|g| {
+                let roles = event
+                    .roles
+                    .iter()
+                    .filter_map(|rid| g.roles.get(rid).map(|r| r.name.clone()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (roles, g.owner_id.get() == uid)
+            })
+            .unwrap_or_else(|| (String::new(), false));
+
+        let _ = self
+            .state
+            .db
+            .upsert_guild_member(gid, uid, event.nick.as_deref(), &roles_str, is_owner)
+            .await;
+    }
+
+    async fn user_update(&self, _ctx: Context, _old: Option<CurrentUser>, new: CurrentUser) {
+        let _ = self
+            .state
+            .db
+            .upsert_discord_user(new.id.get(), &new.name, new.global_name.as_deref(), new.bot)
+            .await;
     }
 }
 

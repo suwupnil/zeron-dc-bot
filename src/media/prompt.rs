@@ -18,9 +18,9 @@ fn to_absolute_path_string(path: &Path) -> String {
     }
 }
 
-/// Builds a structured prompt for Zeron AI sessions including author attribution,
+/// Builds a structured prompt for Sidnorez AI sessions including author attribution,
 /// local file references, OCR output, and audio transcription.
-pub fn build_zeron_prompt(
+pub fn build_sidnorez_prompt(
     user_text: &str,
     attachments: &[MediaAttachment],
     author: &str,
@@ -116,13 +116,13 @@ mod tests {
 
     #[test]
     fn test_text_only() {
-        let prompt = build_zeron_prompt("Hello world", &[], "Alice");
+        let prompt = build_sidnorez_prompt("Hello world", &[], "Alice");
         assert_eq!(prompt, "Alice: Hello world");
     }
 
     #[test]
     fn test_empty_text_and_no_attachments() {
-        let prompt = build_zeron_prompt("", &[], "Bob");
+        let prompt = build_sidnorez_prompt("", &[], "Bob");
         assert_eq!(prompt, "Bob:");
     }
 
@@ -133,7 +133,7 @@ mod tests {
             name: "test.png".to_string(),
             ocr_text: Some("Total: $42.00".to_string()),
         }];
-        let prompt = build_zeron_prompt("What is the total?", &atts, "Alice");
+        let prompt = build_sidnorez_prompt("What is the total?", &atts, "Alice");
         assert!(prompt.contains("Alice: What is the total?"));
         assert!(prompt.contains("See the attached image(s)."));
         assert!(prompt.contains("Attached images (local files — open them to view):"));
@@ -148,7 +148,7 @@ mod tests {
             name: "scenery.jpg".to_string(),
             ocr_text: None,
         }];
-        let prompt = build_zeron_prompt("", &atts, "Bob");
+        let prompt = build_sidnorez_prompt("", &atts, "Bob");
         assert!(prompt.starts_with("Bob: See the attached image(s)."));
         assert!(prompt.contains("- /tmp/scenery.jpg"));
         assert!(!prompt.contains("OCR:"));
@@ -161,7 +161,7 @@ mod tests {
             name: "voice.ogg".to_string(),
             transcript: "Deploy to production immediately.".to_string(),
         }];
-        let prompt = build_zeron_prompt("", &atts, "Charlie");
+        let prompt = build_sidnorez_prompt("", &atts, "Charlie");
         assert_eq!(
             prompt,
             "[Voice message from Charlie]\nTranscript: Deploy to production immediately."
@@ -175,7 +175,7 @@ mod tests {
             name: "data.csv".to_string(),
             mime: "text/csv".to_string(),
         }];
-        let prompt = build_zeron_prompt("Analyze this dataset", &atts, "Dave");
+        let prompt = build_sidnorez_prompt("Analyze this dataset", &atts, "Dave");
         assert!(prompt.contains("Dave: Analyze this dataset"));
         assert!(prompt.contains("See the attached file(s)."));
         assert!(prompt.contains("- /tmp/data.csv"));

@@ -370,7 +370,7 @@ impl DecisionClient {
         let dynamic_bot_name = bot_name.map(|n| n.to_lowercase());
 
         // 1. Direct address to the bot by name or alias (as words)
-        let generic_bot_names = ["zeron", "bot", "assistant"];
+        let generic_bot_names = ["sidnorez", "jaadu", "bot", "assistant"];
         for word in lower.split(|c: char| !c.is_alphanumeric() && c != '@') {
             if generic_bot_names.contains(&word) {
                 return true;
@@ -410,7 +410,8 @@ impl DecisionClient {
         // an interrogative follow-up or clarifying request is intended for the bot.
         if let Some((prev_author, _)) = messages_context.last() {
             let prev_author_lower = prev_author.to_lowercase();
-            let is_prev_bot = prev_author_lower.contains("zeron")
+            let is_prev_bot = prev_author_lower.contains("sidnorez")
+                || prev_author_lower.contains("jaadu")
                 || prev_author_lower.contains("bot")
                 || dynamic_bot_name
                     .as_deref()
@@ -449,7 +450,7 @@ mod tests {
     fn test_fallback_heuristic_queries() {
         assert!(DecisionClient::fallback_heuristic(
             &[],
-            "zeron can you help me with this?",
+            "sidnorez can you help me with this?",
             None
         ));
         assert!(DecisionClient::fallback_heuristic(
@@ -527,7 +528,7 @@ mod tests {
     #[test]
     fn test_fallback_heuristic_conversation_continuation() {
         let bot_context = [
-            ("Alice", "zeron how do I run tests?"),
+            ("Alice", "sidnorez how do I run tests?"),
             ("custombot", "Use cargo test in your terminal."),
         ];
 
@@ -545,7 +546,7 @@ mod tests {
 
         // Peer chatter after bot replied
         let peer_context = [
-            ("Alice", "zeron how do I run tests?"),
+            ("Alice", "sidnorez how do I run tests?"),
             ("custombot", "Use cargo test in your terminal."),
             ("Bob", "hey Alice are you joining the call?"),
         ];

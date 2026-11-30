@@ -29,8 +29,8 @@ struct GatewayJson {
     gateway_url: Option<String>,
 }
 
-/// Model entry written by Magpie's `zeron-dc-bot.agent.mjs` plugin into
-/// `~/.config/zeron-dc-bot/magpie.json`.
+/// Model entry written by Magpie's `sidnorez.agent.mjs` plugin into
+/// `~/.config/sidnorez/magpie.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MagpieAgentModelEntry {
     pub id: String,
@@ -40,7 +40,7 @@ pub struct MagpieAgentModelEntry {
     pub efforts: Option<Vec<String>>,
 }
 
-/// Configuration written by Magpie's `zeron-dc-bot.agent.mjs` plugin.
+/// Configuration written by Magpie's `sidnorez.agent.mjs` plugin.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MagpieAgentConfig {
@@ -55,16 +55,16 @@ pub struct MagpieAgentConfig {
 }
 
 impl MagpieAgentConfig {
-    /// Resolve the default path `~/.config/zeron-dc-bot/magpie.json` (or `ZERON_MAGPIE_CONFIG`).
+    /// Resolve the default path `~/.config/sidnorez/magpie.json` (or `SIDNOREZ_MAGPIE_CONFIG`).
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(explicit) = non_empty_env("ZERON_MAGPIE_CONFIG") {
+        if let Some(explicit) = non_empty_env("SIDNOREZ_MAGPIE_CONFIG") {
             let expanded = shellexpand::tilde(&explicit);
             return Some(PathBuf::from(expanded.as_ref()));
         }
         if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
-            return Some(PathBuf::from(xdg).join("zeron-dc-bot/magpie.json"));
+            return Some(PathBuf::from(xdg).join("sidnorez/magpie.json"));
         }
-        non_empty_env("HOME").map(|h| PathBuf::from(h).join(".config/zeron-dc-bot/magpie.json"))
+        non_empty_env("HOME").map(|h| PathBuf::from(h).join(".config/sidnorez/magpie.json"))
     }
 
     /// Load `magpie.json` if it exists and is valid JSON.
@@ -140,7 +140,7 @@ impl MagpieClient {
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
         let normalized = normalize_magpie_gateway_url(&base_url.into());
         let http = reqwest::Client::builder()
-            .user_agent("zeron-dc-bot-v2/1.0")
+            .user_agent("sidnorez/1.0")
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(30))
             .build()
@@ -211,7 +211,7 @@ impl MagpieClient {
         effort: Option<&str>,
     ) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        insert_header(&mut headers, "x-magpie-caller-agent", "zeron-dc-bot-v2");
+        insert_header(&mut headers, "x-magpie-caller-agent", "sidnorez");
         insert_header(&mut headers, "x-magpie-caller-via", "discord");
 
         if let Some(dir) = work_dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -243,7 +243,7 @@ impl MagpieClient {
         self.fetch_gateway_models().await.is_ok()
     }
 
-    /// Fetch available models: prefers Magpie agent plugin's curated list (`~/.config/zeron-dc-bot/magpie.json`),
+    /// Fetch available models: prefers Magpie agent plugin's curated list (`~/.config/sidnorez/magpie.json`),
     /// falling back to `GET /v1/models` with a 30-second in-memory cache.
     pub async fn list_models(&self) -> BotResult<Vec<ModelInfo>> {
         if let Some(curated) = MagpieAgentConfig::load_default().and_then(|c| c.into_model_infos())
@@ -561,7 +561,7 @@ mod tests {
             headers
                 .get("x-magpie-caller-agent")
                 .and_then(|v| v.to_str().ok()),
-            Some("zeron-dc-bot-v2")
+            Some("sidnorez")
         );
         assert_eq!(
             headers
@@ -605,7 +605,7 @@ mod tests {
             &path,
             r#"{
                 "gatewayUrl": "http://127.0.0.1:3425/v1",
-                "gatewayKey": "magpie-zeron-dc-bot",
+                "gatewayKey": "magpie-sidnorez",
                 "model": "devin/swe-2-flash",
                 "models": [
                     {
@@ -620,7 +620,7 @@ mod tests {
 
         let cfg = MagpieAgentConfig::load_from_path(&path).unwrap();
         assert_eq!(cfg.gateway_url.as_deref(), Some("http://127.0.0.1:3425/v1"));
-        assert_eq!(cfg.gateway_key.as_deref(), Some("magpie-zeron-dc-bot"));
+        assert_eq!(cfg.gateway_key.as_deref(), Some("magpie-sidnorez"));
         assert_eq!(cfg.model.as_deref(), Some("devin/swe-2-flash"));
         let models = cfg.into_model_infos().unwrap();
         assert_eq!(models.len(), 1);

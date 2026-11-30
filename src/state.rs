@@ -69,18 +69,13 @@ pub struct SessionData {
     pub handoff_context: Option<String>,
 }
 
-fn local_mcp_url(bind: &str) -> String {
-    let trimmed = bind.trim();
-    let host_port = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
-        format!("127.0.0.1:{}", port)
-    } else if let Some(port) = trimmed.strip_prefix("[::]:") {
-        format!("127.0.0.1:{}", port)
-    } else if let Some(port) = trimmed.strip_prefix(":::") {
-        format!("127.0.0.1:{}", port)
-    } else {
-        trimmed.to_string()
-    };
-    format!("http://{}/mcp", host_port)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissedMessage {
+    pub author_name: String,
+    pub username: String,
+    pub user_id: u64,
+    pub content: String,
+    pub timestamp: String,
 }
 
 #[derive(Clone)]
@@ -95,6 +90,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub sessions: Arc<RwLock<HashMap<u64, SessionData>>>,
     pub preferences: Arc<RwLock<Preferences>>,
+    pub missed_messages: Arc<RwLock<HashMap<u64, Vec<MissedMessage>>>>,
     storage_path: PathBuf,
     preferences_path: PathBuf,
 }
@@ -107,13 +103,13 @@ impl AppState {
             .map(|p| p.join("preferences.json"))
             .unwrap_or_else(|| PathBuf::from("preferences.json"));
 
-        // If sqlite_db_path is still the default "./zeron.db" while session_storage_path
-        // was customized (e.g., in tests or custom deployments), colocate zeron.db next
-        // to session_storage_path so parallel tests never collide on ./zeron.db.
-        let db_path = if config.sqlite_db_path.as_path() == std::path::Path::new("./zeron.db")
+        // If sqlite_db_path is still the default "./sidnorez.db" while session_storage_path
+        // was customized (e.g., in tests or custom deployments), colocate sidnorez.db next
+        // to session_storage_path so parallel tests never collide on ./sidnorez.db.
+        let db_path = if config.sqlite_db_path.as_path() == std::path::Path::new("./sidnorez.db")
             && storage_path.as_path() != std::path::Path::new("./sessions.json")
         {
-            storage_path.with_file_name("zeron.db")
+            storage_path.with_file_name("sidnorez.db")
         } else {
             config.sqlite_db_path.clone()
         };
@@ -139,12 +135,8 @@ impl AppState {
                 .with_mcp_endpoint(memory_mcp_url.clone(), config.magpie_gateway_key.clone());
         }
         if !config.discord_token.trim().is_empty() {
-            rig_backend = rig_backend
-                .with_http(Arc::new(serenity::http::Http::new(&config.discord_token)))
-                .with_mcp_endpoint(
-                    local_mcp_url(&config.internal_http_bind),
-                    Some(config.mcp_auth_token.clone()),
-                );
+            rig_backend =
+                rig_backend.with_http(Arc::new(serenity::http::Http::new(&config.discord_token)));
         }
         let router = BackendRouter::new(Arc::new(rig_backend));
 
@@ -173,7 +165,7 @@ impl AppState {
         )
         .with_refresh_token(config.cloudflare_refresh_token.clone());
         let http_client = reqwest::Client::builder()
-            .user_agent("zeron-dc-bot/1.0")
+            .user_agent("sidnorez/1.0")
             .connect_timeout(std::time::Duration::from_millis(800))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -188,9 +180,25 @@ impl AppState {
             http_client,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             preferences: Arc::new(RwLock::new(Preferences::default())),
+            missed_messages: Arc::new(RwLock::new(HashMap::new())),
             storage_path,
             preferences_path,
         }
+    }
+
+    pub async fn push_missed_message(&self, channel_id: u64, msg: MissedMessage) {
+        let mut map = self.missed_messages.write().await;
+        let entry = map.entry(channel_id).or_default();
+        entry.push(msg);
+        if entry.len() > 25 {
+            let excess = entry.len() - 25;
+            entry.drain(0..excess);
+        }
+    }
+
+    pub async fn take_missed_messages(&self, channel_id: u64) -> Vec<MissedMessage> {
+        let mut map = self.missed_messages.write().await;
+        map.remove(&channel_id).unwrap_or_default()
     }
 
     /// Load persisted sessions and preferences from SQLite (with zero-downtime JSON import)
@@ -262,7 +270,7 @@ impl AppState {
             let mut map = self.sessions.write().await;
             *map = loaded;
             info!(
-                "Restored {} Discord-Zeron session mappings from SQLite",
+                "Restored {} Discord-Sidnorez session mappings from SQLite",
                 count
             );
         }
@@ -619,7 +627,7 @@ impl AppState {
         Ok(cloned)
     }
 
-    /// Resume monitoring a previously closed session, optionally attaching a specific Zeron session ID
+    /// Resume monitoring a previously closed session, optionally attaching a specific Sidnorez session ID
     pub async fn resume_session(
         &self,
         channel_id: u64,
@@ -713,7 +721,7 @@ impl AppState {
         Ok(cloned)
     }
 
-    /// Get or create a main Zeron chat session (legacy/fallback helper)
+    /// Get or create a main Sidnorez chat session (legacy/fallback helper)
     pub async fn get_or_create_channel_session(
         &self,
         channel_id: u64,
@@ -738,7 +746,7 @@ impl AppState {
             .await
     }
 
-    /// Get or create a side Zeron chat session for a Discord thread
+    /// Get or create a side Sidnorez chat session for a Discord thread
     pub async fn get_or_create_thread_session(
         &self,
         thread_id: u64,
@@ -758,7 +766,7 @@ impl AppState {
 
         // Ensure parent channel has an active project session
         let parent_session = self.get_session(parent_channel_id).await.ok_or_else(|| {
-            BotError::Session("Parent channel has no Zeron session to branch from".into())
+            BotError::Session("Parent channel has no Sidnorez session to branch from".into())
         })?;
 
         if parent_session.is_closed {
@@ -774,7 +782,7 @@ impl AppState {
         }
 
         info!(
-            "Forking side chat in Zeron for Discord thread '{}' ({}) from parent session {}",
+            "Forking side chat in Sidnorez for Discord thread '{}' ({}) from parent session {}",
             thread_name, thread_id, parent_session.chat_id
         );
 
@@ -832,8 +840,8 @@ impl AppState {
     }
 
     /// Update harness, model and effort for a channel/thread session.
-    /// This archives the previous Zeron chat session and creates a fresh chat session
-    /// in Zeron with the newly selected harness, model, and reasoning level, ensuring that
+    /// This archives the previous Sidnorez chat session and creates a fresh chat session
+    /// with the newly selected model and reasoning level, ensuring that
     /// the AI runner actually switches to the requested agent.
     pub async fn set_harness_model_and_effort(
         &self,
@@ -852,7 +860,7 @@ impl AppState {
         };
 
         // Extract recent conversation transcript from the old chat so the new model inherits
-        // full memory of the conversation, exactly like Zeron's native provider handoff.
+        // full memory of the conversation, preserving seamless provider handoff.
         // Falls back to SQLite message history if backend transcript is empty/unavailable.
         let backend_handoff = match self.router.read_history(&old_session, 30).await {
             Ok(messages) if !messages.is_empty() => {

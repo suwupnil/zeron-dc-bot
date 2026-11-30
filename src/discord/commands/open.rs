@@ -7,7 +7,7 @@ use serenity::all::{
 use tracing::{info, warn};
 
 pub fn register() -> CreateCommand {
-    CreateCommand::new("open").description("Open the Zeron Control Dashboard in Discord")
+    CreateCommand::new("open").description("Open the Sidnorez Control Dashboard in Discord")
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) -> BotResult<()> {
@@ -73,9 +73,9 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                 .unwrap_or_else(|| command.application_id.to_string());
 
             let embed = CreateEmbed::new()
-                .title("🧭 Zeron Control Dashboard — Activity Setup")
+                .title("🧭 Sidnorez Control Dashboard — Activity Setup")
                 .description(format!(
-                    "To launch the Zeron Control Dashboard as an embedded Discord Activity:\n\n\
+                    "To launch the Sidnorez Control Dashboard as an embedded Discord Activity:\n\n\
                     1. Open the [Discord Developer Portal](https://discord.com/developers/applications/{}/activities).\n\
                     2. Enable **Activities** and add a URL mapping:\n\
                        - **Prefix:** `/`\n\
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(val["name"], "open");
         assert_eq!(
             val["description"],
-            "Open the Zeron Control Dashboard in Discord"
+            "Open the Sidnorez Control Dashboard in Discord"
         );
     }
 

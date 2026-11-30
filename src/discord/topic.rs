@@ -21,7 +21,7 @@ pub const DEFAULT_SKILLS: &[&str] = &[
 
 // Built-in MCP servers list
 pub const DEFAULT_MCP_SERVERS: &[&str] = &[
-    "zeron-engine",
+    "sidnorez-engine",
     "github",
     "sqlite",
     "postgres",
@@ -35,7 +35,7 @@ pub const DEFAULT_MCP_SERVERS: &[&str] = &[
     "kubernetes",
 ];
 
-/// Collect available skills and MCP servers from installed filesystem paths and Zeron MCP plugins
+/// Collect available skills and MCP servers from installed filesystem paths
 pub async fn get_available_skills_and_mcp(_state: &AppState) -> (Vec<String>, Vec<String>) {
     let mut skills_set = BTreeSet::new();
     let mut mcp_set = BTreeSet::new();
@@ -51,7 +51,7 @@ pub async fn get_available_skills_and_mcp(_state: &AppState) -> (Vec<String>, Ve
         format!("{}/.gemini/antigravity-cli/builtin/skills", home),
         format!("{}/.gemini/config/skills", home),
         format!("{}/.hermes/hermes-agent/skills", home),
-        format!("{}/.zeron/skills", home),
+        format!("{}/.sidnorez/skills", home),
         format!("{}/.config/skills", home),
         format!("{}/.codex/skills", home),
         "./skills".to_string(),
@@ -81,7 +81,7 @@ fn candidate_skill_dirs(home: &str) -> Vec<String> {
         format!("{}/.gemini/antigravity-cli/builtin/skills", home),
         format!("{}/.gemini/config/skills", home),
         format!("{}/.hermes/hermes-agent/skills", home),
-        format!("{}/.zeron/skills", home),
+        format!("{}/.sidnorez/skills", home),
         format!("{}/.config/skills", home),
         format!("{}/.codex/skills", home),
         "./skills".to_string(),

@@ -1,14 +1,14 @@
+use sidnorez::config::Config;
+use sidnorez::db::{DbStore, NewMessage};
+use sidnorez::state::{AppState, Preferences, SessionData, SessionOrigin};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tempfile::tempdir;
-use zeron_dc_bot::config::Config;
-use zeron_dc_bot::db::{DbStore, NewMessage};
-use zeron_dc_bot::state::{AppState, Preferences, SessionData, SessionOrigin};
 
 #[tokio::test]
 async fn test_wal_pragmas_and_schema_migrations() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("nested").join("zeron.db");
+    let db_path = dir.path().join("nested").join("sidnorez.db");
 
     let db = DbStore::open(&db_path).expect("DbStore::open should succeed");
     assert_eq!(db.journal_mode().await.unwrap().to_lowercase(), "wal");
@@ -59,7 +59,7 @@ async fn test_legacy_json_to_sqlite_migration_via_app_state() {
     let dir = tempdir().unwrap();
     let sessions_path = dir.path().join("sessions.json");
     let preferences_path = dir.path().join("preferences.json");
-    let db_path = dir.path().join("zeron.db");
+    let db_path = dir.path().join("sidnorez.db");
 
     let mut legacy_sessions = HashMap::new();
     legacy_sessions.insert(
@@ -295,9 +295,43 @@ async fn test_channel_and_thread_history_and_handoff() {
 fn test_app_state_new_falls_back_to_in_memory_if_db_path_uncreatable() {
     let config = Config {
         discord_token: "mock".to_string(),
-        sqlite_db_path: PathBuf::from("/dev/null/cannot-create-dir/zeron.db"),
+        sqlite_db_path: PathBuf::from("/dev/null/cannot-create-dir/sidnorez.db"),
         ..Default::default()
     };
     let state = AppState::new(config);
     assert!(state.db.path().is_none());
+}
+
+#[tokio::test]
+async fn test_discord_user_identity_and_guild_tracking() {
+    let db = DbStore::open_in_memory().unwrap();
+    db.upsert_guild_info(100, "Sidnorez Server", 42, Some("Main workspace"))
+        .await
+        .unwrap();
+    db.upsert_discord_user(42, "swap_old", Some("Swap"), false)
+        .await
+        .unwrap();
+    db.upsert_guild_member(100, 42, Some("OwnerNick"), "Admin, Dev", true)
+        .await
+        .unwrap();
+
+    // User changes username and nickname; fixed user_id updates existing record
+    db.upsert_discord_user(42, "swap_new", Some("Swapnil"), false)
+        .await
+        .unwrap();
+    db.upsert_guild_member(100, 42, Some("NewNick"), "Admin", true)
+        .await
+        .unwrap();
+
+    let ginfo = db.get_guild_info(100).await.unwrap().unwrap();
+    assert_eq!(ginfo.name, "Sidnorez Server");
+    assert_eq!(ginfo.owner_id, 42);
+
+    let members = db.list_guild_members(100).await.unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user_id, 42);
+    assert_eq!(members[0].username, "swap_new");
+    assert_eq!(members[0].global_name.as_deref(), Some("Swapnil"));
+    assert_eq!(members[0].nickname.as_deref(), Some("NewNick"));
+    assert!(members[0].is_owner);
 }

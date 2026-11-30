@@ -108,7 +108,7 @@ cat << 'EOF'
  /____\___|_|  \___/|_| |_|\___|_\___\__,_\__| \___/ \__|
 EOF
 printf "%b" "${RESET}"
-printf "%b\n" "${BOLD}   Discord Bridge Bot for Zeron Multi-Agent Engine${RESET}"
+printf "%b\n" "${BOLD}   Sidnorez — Discord AI Assistant${RESET}"
 printf "%b\n\n" "${CYAN}================================================================${RESET}"
 
 # 1. System & Architecture Detection
@@ -166,11 +166,11 @@ done
 # 2. Determine Installation Targets
 TARGET_USER="${SUDO_USER:-$USER}"
 TARGET_HOME=$(eval echo "~$TARGET_USER")
-INSTALL_DIR="${INSTALL_DIR:-$TARGET_HOME/zeron-dc-bot}"
+INSTALL_DIR="${INSTALL_DIR:-$TARGET_HOME/sidnorez}"
 BIN_DIR="${BIN_DIR:-/usr/local/bin}"
 
 printf "%b✔ Install Directory:%b %s\n" "$GREEN" "$RESET" "$INSTALL_DIR"
-printf "%b✔ Binary Location:%b   %s/zeron-dc-bot\n\n" "$GREEN" "$RESET" "$BIN_DIR"
+printf "%b✔ Binary Location:%b   %s/sidnorez\n\n" "$GREEN" "$RESET" "$BIN_DIR"
 
 # 3. Download and Install Prebuilt Binary from GitHub Actions
 printf "%b===> Step 1: Downloading prebuilt binary from GitHub...%b\n" "$CYAN" "$RESET"
@@ -178,7 +178,7 @@ printf "%b===> Step 1: Downloading prebuilt binary from GitHub...%b\n" "$CYAN" "
 if [ "${SKIP_DOWNLOAD:-0}" = "1" ] || [ "${1:-}" = "--skip-download" ]; then
     printf "%bSkipping binary download (SKIP_DOWNLOAD=1 / --skip-download).%b\n\n" "$YELLOW" "$RESET"
 else
-    TMP_DIR="$(mktemp -d /tmp/zeron-dc-bot-install.XXXXXX)"
+    TMP_DIR="$(mktemp -d /tmp/sidnorez-install.XXXXXX)"
     cleanup() {
         rm -rf "$TMP_DIR"
     }
@@ -186,16 +186,16 @@ else
 
     VERSION="${VERSION:-latest}"
     if [ "$VERSION" = "latest" ]; then
-        DOWNLOAD_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/zeron-dc-bot-${TARGET}.tar.gz"
+        DOWNLOAD_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/sidnorez-${TARGET}.tar.gz"
         API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
     else
-        DOWNLOAD_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${VERSION}/zeron-dc-bot-${TARGET}.tar.gz"
+        DOWNLOAD_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${VERSION}/sidnorez-${TARGET}.tar.gz"
         API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/tags/${VERSION}"
     fi
     printf "Fetching: %b%s%b\n" "$CYAN" "$DOWNLOAD_URL" "$RESET"
 
     DOWNLOAD_SUCCESS=false
-    if curl -fSL --progress-bar "$DOWNLOAD_URL" -o "$TMP_DIR/zeron-dc-bot.tar.gz"; then
+    if curl -fSL --progress-bar "$DOWNLOAD_URL" -o "$TMP_DIR/sidnorez.tar.gz"; then
         DOWNLOAD_SUCCESS=true
     else
         # Fallback 1: query GitHub Releases API for specified version/tag
@@ -205,7 +205,7 @@ else
 
         if [ -n "$ASSET_URL" ]; then
             printf "Found asset: %s\n" "$ASSET_URL"
-            if curl -fSL --progress-bar "$ASSET_URL" -o "$TMP_DIR/zeron-dc-bot.tar.gz"; then
+            if curl -fSL --progress-bar "$ASSET_URL" -o "$TMP_DIR/sidnorez.tar.gz"; then
                 DOWNLOAD_SUCCESS=true
             fi
         fi
@@ -216,7 +216,7 @@ else
             ASSET_URL=$(echo "$RELEASES_LIST" | grep "browser_download_url" | grep "${TARGET}.tar.gz" | head -n 1 | cut -d '"' -f 4 || true)
             if [ -n "$ASSET_URL" ]; then
                 printf "Found asset from releases list: %s\n" "$ASSET_URL"
-                if curl -fSL --progress-bar "$ASSET_URL" -o "$TMP_DIR/zeron-dc-bot.tar.gz"; then
+                if curl -fSL --progress-bar "$ASSET_URL" -o "$TMP_DIR/sidnorez.tar.gz"; then
                     DOWNLOAD_SUCCESS=true
                 fi
             fi
@@ -229,32 +229,32 @@ else
         exit 1
     fi
 
-    tar -xzf "$TMP_DIR/zeron-dc-bot.tar.gz" -C "$TMP_DIR"
+    tar -xzf "$TMP_DIR/sidnorez.tar.gz" -C "$TMP_DIR"
 
-    if [ ! -f "$TMP_DIR/zeron-dc-bot" ]; then
-        printf "%bError: Binary 'zeron-dc-bot' not found in downloaded archive.%b\n" "$RED" "$RESET" >&2
+    if [ ! -f "$TMP_DIR/sidnorez" ]; then
+        printf "%bError: Binary 'sidnorez' not found in downloaded archive.%b\n" "$RED" "$RESET" >&2
         exit 1
     fi
 
-    chmod +x "$TMP_DIR/zeron-dc-bot"
+    chmod +x "$TMP_DIR/sidnorez"
 
-    if [ -f "$TMP_DIR/zeron-dc-bot.agent.mjs" ]; then
+    if [ -f "$TMP_DIR/sidnorez.agent.mjs" ]; then
         mkdir -p "$INSTALL_DIR/magpie"
-        cp "$TMP_DIR/zeron-dc-bot.agent.mjs" "$INSTALL_DIR/magpie/zeron-dc-bot.agent.mjs"
+        cp "$TMP_DIR/sidnorez.agent.mjs" "$INSTALL_DIR/magpie/sidnorez.agent.mjs"
         chown -R "$TARGET_USER:$TARGET_USER" "$INSTALL_DIR/magpie" 2>/dev/null || true
     fi
 
     if [ -w "$BIN_DIR" ] || (! [ -e "$BIN_DIR" ] && [ -w "$(dirname "$BIN_DIR")" ]); then
         mkdir -p "$BIN_DIR"
-        cp "$TMP_DIR/zeron-dc-bot" "$BIN_DIR/zeron-dc-bot"
-        chmod +x "$BIN_DIR/zeron-dc-bot"
+        cp "$TMP_DIR/sidnorez" "$BIN_DIR/sidnorez"
+        chmod +x "$BIN_DIR/sidnorez"
     else
         run_as_root mkdir -p "$BIN_DIR"
-        run_as_root cp "$TMP_DIR/zeron-dc-bot" "$BIN_DIR/zeron-dc-bot"
-        run_as_root chmod +x "$BIN_DIR/zeron-dc-bot"
+        run_as_root cp "$TMP_DIR/sidnorez" "$BIN_DIR/sidnorez"
+        run_as_root chmod +x "$BIN_DIR/sidnorez"
     fi
 
-    printf "%b✔ Binary successfully installed to %s/zeron-dc-bot%b\n\n" "$GREEN" "$BIN_DIR" "$RESET"
+    printf "%b✔ Binary successfully installed to %s/sidnorez%b\n\n" "$GREEN" "$BIN_DIR" "$RESET"
 fi
 
 # 4. Interactive Configuration Wizard (.env)
@@ -309,17 +309,11 @@ if [ "$RECONFIGURE" = true ]; then
         fi
     done
 
-    printf "\n%b--- Zeron Engine Configuration ---%b\n" "$BOLD" "$RESET"
-    prompt_read "4. Path to Zeron binary [zeron]: " ZERON_PATH "zeron"
-    if ! command -v "$ZERON_PATH" &>/dev/null && [ ! -f "$ZERON_PATH" ]; then
-        printf "%bNotice: '%s' not found yet in PATH or filesystem. Ensure Zeron is installed before launching.%b\n" "$YELLOW" "$ZERON_PATH" "$RESET"
-    fi
-
-    prompt_read "5. Default Harness (e.g., codex, claude-code, devin, antigravity) [codex]: " DEFAULT_HARNESS "codex"
-    prompt_read "6. Default Model (e.g., gpt-6.1-sol, claude-sonnet-5, or press Enter for default): " DEFAULT_MODEL ""
+    printf "\n%b--- Sidnorez Agent Configuration ---%b\n" "$BOLD" "$RESET"
+    prompt_read "4. Default Model (e.g., devin/swe-2-flash, or press Enter for Magpie default): " DEFAULT_MODEL ""
     DEFAULT_PROJECT_DIR_FALLBACK="${TARGET_HOME}/projects"
-    prompt_read "7. Default Project / Workspace Directory [${DEFAULT_PROJECT_DIR_FALLBACK}]: " DEFAULT_PROJECT_DIR "${DEFAULT_PROJECT_DIR_FALLBACK}"
-    prompt_read "8. Command Prefix [!z]: " COMMAND_PREFIX "!z"
+    prompt_read "5. Default Project / Workspace Directory [${DEFAULT_PROJECT_DIR_FALLBACK}]: " DEFAULT_PROJECT_DIR "${DEFAULT_PROJECT_DIR_FALLBACK}"
+    prompt_read "6. Command Prefix [!z]: " COMMAND_PREFIX "!z"
 
     # Ensure default project directory exists
     mkdir -p "$DEFAULT_PROJECT_DIR" 2>/dev/null || true
@@ -483,9 +477,7 @@ EOF
 
     cat << EOF >> "$ENV_FILE"
 
-# Zeron Engine Configuration
-ZERON_PATH=${ZERON_PATH}
-DEFAULT_HARNESS=${DEFAULT_HARNESS}
+# Sidnorez Configuration
 DEFAULT_PROJECT_DIR=${DEFAULT_PROJECT_DIR}
 EOF
 
@@ -614,23 +606,23 @@ if [ -z "$MAGPIE_BIN" ]; then
     MAGPIE_BIN="$(find_magpie_bin)"
 fi
 
-PLUGIN_DEST="${INSTALL_DIR}/magpie/zeron-dc-bot.agent.mjs"
+PLUGIN_DEST="${INSTALL_DIR}/magpie/sidnorez.agent.mjs"
 if [ ! -f "$PLUGIN_DEST" ]; then
     mkdir -p "${INSTALL_DIR}/magpie"
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
-    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../magpie/zeron-dc-bot.agent.mjs" ]; then
-        cp "${SCRIPT_DIR}/../magpie/zeron-dc-bot.agent.mjs" "$PLUGIN_DEST"
+    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../magpie/sidnorez.agent.mjs" ]; then
+        cp "${SCRIPT_DIR}/../magpie/sidnorez.agent.mjs" "$PLUGIN_DEST"
     else
-        curl -fsSL "https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/magpie/zeron-dc-bot.agent.mjs" -o "$PLUGIN_DEST" || true
+        curl -fsSL "https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/magpie/sidnorez.agent.mjs" -o "$PLUGIN_DEST" || true
     fi
     chown -R "$TARGET_USER:$TARGET_USER" "${INSTALL_DIR}/magpie" 2>/dev/null || true
 fi
 
-ZERON_MAGPIE_CFG="${TARGET_HOME}/.config/zeron-dc-bot/magpie.json"
-if [ ! -f "$ZERON_MAGPIE_CFG" ]; then
-    mkdir -p "$(dirname "$ZERON_MAGPIE_CFG")"
-    echo '{}' > "$ZERON_MAGPIE_CFG"
-    chown -R "$TARGET_USER:$TARGET_USER" "${TARGET_HOME}/.config/zeron-dc-bot" 2>/dev/null || true
+SIDNOREZ_MAGPIE_CFG="${TARGET_HOME}/.config/sidnorez/magpie.json"
+if [ ! -f "$SIDNOREZ_MAGPIE_CFG" ]; then
+    mkdir -p "$(dirname "$SIDNOREZ_MAGPIE_CFG")"
+    echo '{}' > "$SIDNOREZ_MAGPIE_CFG"
+    chown -R "$TARGET_USER:$TARGET_USER" "${TARGET_HOME}/.config/sidnorez" 2>/dev/null || true
 fi
 
 if [ -n "$MAGPIE_BIN" ] && [ -f "$PLUGIN_DEST" ]; then
@@ -646,14 +638,14 @@ fi
 # 5. Setup Systemd Service (Linux only)
 if [ "$OS" = "Linux" ] && command -v systemctl &>/dev/null; then
     printf "%b===> Step 3: Systemd Daemon Service%b\n" "$CYAN" "$RESET"
-    prompt_read "Would you like to install and enable zeron-dc-bot as a systemd service? [Y/n]: " SETUP_SYSTEMD "y"
+    prompt_read "Would you like to install and enable sidnorez as a systemd service? [Y/n]: " SETUP_SYSTEMD "y"
 
     if [[ "$SETUP_SYSTEMD" =~ ^[Yy]$ ]]; then
-        SERVICE_FILE="/etc/systemd/system/zeron-dc-bot.service"
+        SERVICE_FILE="/etc/systemd/system/sidnorez.service"
 
         cat << EOF | run_as_root tee "$SERVICE_FILE" > /dev/null
 [Unit]
-Description=Zeron Discord Bridge Bot
+Description=Sidnorez Discord AI Assistant
 After=network.target
 
 [Service]
@@ -662,7 +654,7 @@ User=${TARGET_USER}
 WorkingDirectory=${INSTALL_DIR}
 EnvironmentFile=-${INSTALL_DIR}/.env
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${TARGET_HOME}/.cargo/bin:${TARGET_HOME}/.local/bin"
-ExecStart=${BIN_DIR}/zeron-dc-bot
+ExecStart=${BIN_DIR}/sidnorez
 Restart=always
 RestartSec=5
 
@@ -673,13 +665,13 @@ EOF
         printf "%b✔ Created %s%b\n" "$GREEN" "$SERVICE_FILE" "$RESET"
 
         run_as_root systemctl daemon-reload
-        run_as_root systemctl enable --now zeron-dc-bot.service
+        run_as_root systemctl enable --now sidnorez.service
 
         sleep 1
-        if systemctl is-active --quiet zeron-dc-bot.service; then
-            printf "%b✔ zeron-dc-bot systemd service is active and running!%b\n\n" "$GREEN" "$RESET"
+        if systemctl is-active --quiet sidnorez.service; then
+            printf "%b✔ sidnorez systemd service is active and running!%b\n\n" "$GREEN" "$RESET"
         else
-            printf "%bNotice: Service installed. Status: %s%b\n\n" "$YELLOW" "$(systemctl is-active zeron-dc-bot.service || true)" "$RESET"
+            printf "%bNotice: Service installed. Status: %s%b\n\n" "$YELLOW" "$(systemctl is-active sidnorez.service || true)" "$RESET"
         fi
     fi
 fi
@@ -687,18 +679,18 @@ fi
 # 6. Installation Summary
 printf "%b================================================================%b\n" "$CYAN" "$RESET"
 printf "%b🎉 Installation Complete!%b\n\n" "${GREEN}${BOLD}" "$RESET"
-printf "  • Binary:       %b%s/zeron-dc-bot%b\n" "$BOLD" "$BIN_DIR" "$RESET"
+printf "  • Binary:       %b%s/sidnorez%b\n" "$BOLD" "$BIN_DIR" "$RESET"
 printf "  • Config:       %b%s/.env%b\n" "$BOLD" "$INSTALL_DIR" "$RESET"
 printf "  • State File:   %b%s/sessions.json%b\n" "$BOLD" "$INSTALL_DIR" "$RESET"
 
 if [ "$OS" = "Linux" ] && command -v systemctl &>/dev/null; then
     printf "\n%bUseful Management Commands:%b\n" "$BOLD" "$RESET"
-    printf "  • View live logs:       %bsudo journalctl -u zeron-dc-bot -f%b\n" "$CYAN" "$RESET"
-    printf "  • Check service status: %bsudo systemctl status zeron-dc-bot%b\n" "$CYAN" "$RESET"
-    printf "  • Restart bot:          %bsudo systemctl restart zeron-dc-bot%b\n" "$CYAN" "$RESET"
-    printf "  • Stop bot:             %bsudo systemctl stop zeron-dc-bot%b\n" "$CYAN" "$RESET"
+    printf "  • View live logs:       %bsudo journalctl -u sidnorez -f%b\n" "$CYAN" "$RESET"
+    printf "  • Check service status: %bsudo systemctl status sidnorez%b\n" "$CYAN" "$RESET"
+    printf "  • Restart bot:          %bsudo systemctl restart sidnorez%b\n" "$CYAN" "$RESET"
+    printf "  • Stop bot:             %bsudo systemctl stop sidnorez%b\n" "$CYAN" "$RESET"
 else
     printf "\n%bTo launch the bot manually:%b\n" "$BOLD" "$RESET"
-    printf "  cd %s && %s/zeron-dc-bot\n" "$INSTALL_DIR" "$BIN_DIR"
+    printf "  cd %s && %s/sidnorez\n" "$INSTALL_DIR" "$BIN_DIR"
 fi
 printf "%b================================================================%b\n\n" "$CYAN" "$RESET"

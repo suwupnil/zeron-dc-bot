@@ -5,7 +5,7 @@ use serenity::all::{CommandInteraction, Context, CreateCommand, EditInteractionR
 
 pub fn register() -> CreateCommand {
     CreateCommand::new("close")
-        .description("End the current Zeron session and stop monitoring this channel")
+        .description("End the current Sidnorez session and stop monitoring this channel")
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) -> BotResult<()> {
@@ -20,7 +20,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
             let _ = topic::clear_channel_topic(ctx, channel_id).await;
 
             let edit = EditInteractionResponse::new().content(format!(
-                "🔒 **Zeron Session Closed**\n\
+                "🔒 **Sidnorez Session Closed**\n\
                  - **Session ID:** `{}`\n\
                  - **Directory:** `{}`\n\
                  This channel is no longer monitored.\n\

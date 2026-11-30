@@ -2,6 +2,7 @@ pub mod history;
 pub mod schema;
 pub mod sessions;
 pub mod skills;
+pub mod users;
 
 use crate::error::{BotError, BotResult};
 use crate::state::{Preferences, SessionData};
@@ -14,6 +15,7 @@ use tracing::info;
 
 pub use history::{MessageRecord, NewMessage};
 pub use skills::SkillRecord;
+pub use users::{DiscordUserRecord, GuildInfoRecord, GuildMemberView};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationReport {

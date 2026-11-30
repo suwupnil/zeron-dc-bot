@@ -718,7 +718,7 @@ mod tests {
             "channel_id": "123456",
             "author": {
                 "id": "999888777666555444",
-                "username": "zeron-bot",
+                "username": "sidnorez-bot",
                 "discriminator": "0000",
                 "bot": true
             },

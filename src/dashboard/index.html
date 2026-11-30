@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Zeron Control Dashboard</title>
+  <title>Sidnorez Control Dashboard</title>
   <style>
     :root {
       --bg: #1e1f22;
@@ -127,7 +127,7 @@
 <body>
   <header>
     <div class="brand">
-      <span>Zeron Control Dashboard</span>
+      <span>Sidnorez Control Dashboard</span>
       <span id="ipc-status" class="badge">Standalone</span>
       <span id="ws-status" class="badge">WS: connecting</span>
     </div>
@@ -216,7 +216,7 @@
     (function initDiscordIpc() {
       const badge = document.getElementById("ipc-status");
       if (window.parent && window.parent !== window) {
-        const frameId = new URLSearchParams(window.location.search).get("frame_id") || "zeron-dashboard";
+        const frameId = new URLSearchParams(window.location.search).get("frame_id") || "sidnorez-dashboard";
         window.addEventListener("message", (event) => {
           const payload = event && event.data;
           if (!payload) return;

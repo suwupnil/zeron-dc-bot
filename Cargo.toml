@@ -1,13 +1,13 @@
 [package]
-name = "zeron-dc-bot"
+name = "sidnorez"
 version = "0.1.0"
 edition = "2021"
 authors = ["suwupnil <sw@pnil.in>"]
-description = "Discord bridge bot for local Zeron AI agent sessions and side-chat threads"
+description = "Discord AI agent bridge bot powered by Sidnorez and Magpie"
 license = "MIT"
 repository = "https://github.com/suwupnil/zeron-dc-bot"
 readme = "README.md"
-keywords = ["discord", "bot", "zeron", "ai-agents", "mcp"]
+keywords = ["discord", "bot", "sidnorez", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
@@ -30,14 +30,9 @@ rig-core = { version = "0.47.1", features = ["reqwest", "rustls"] }
 rig-agent = "0.47.1"
 rig-rmcp = "0.47.1"
 rmcp = { version = "3.12.0", features = [
-    "server",
-    "macros",
-    "transport-streamable-http-server",
     "transport-async-rw",
-    "transport-child-process",
     "transport-streamable-http-client-reqwest",
 ] }
-rmcp-macros = "3.12.0"
 rusqlite = { version = "0.43.0", features = ["bundled-full"] }
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }

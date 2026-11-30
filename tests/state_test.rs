@@ -1,7 +1,7 @@
+use sidnorez::config::Config;
+use sidnorez::state::{AppState, SessionData, SessionOrigin};
 use std::path::PathBuf;
 use tempfile::tempdir;
-use zeron_dc_bot::config::Config;
-use zeron_dc_bot::state::{AppState, SessionData, SessionOrigin};
 
 fn make_test_config(storage_path: PathBuf) -> Config {
     Config {
@@ -247,7 +247,7 @@ async fn test_legacy_harness_normalized_to_rig_on_load() {
     )
     .unwrap();
 
-    let mut legacy_prefs = zeron_dc_bot::state::Preferences {
+    let mut legacy_prefs = sidnorez::state::Preferences {
         last_harness: Some("grok".to_string()),
         ..Default::default()
     };
@@ -285,4 +285,44 @@ async fn test_legacy_harness_normalized_to_rig_on_load() {
         prefs.last_effort_by_harness.get("rig").map(String::as_str),
         Some("high")
     );
+}
+
+#[tokio::test]
+async fn test_missed_messages_buffer_and_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_test_config(dir.path().join("sessions.json"));
+    let state = AppState::new(config);
+
+    state
+        .push_missed_message(
+            555,
+            sidnorez::state::MissedMessage {
+                author_name: "Alice".to_string(),
+                username: "alice".to_string(),
+                user_id: 101,
+                content: "Checking logs".to_string(),
+                timestamp: "2026-12-01T00:00:00Z".to_string(),
+            },
+        )
+        .await;
+    state
+        .push_missed_message(
+            555,
+            sidnorez::state::MissedMessage {
+                author_name: "Bob".to_string(),
+                username: "bob".to_string(),
+                user_id: 102,
+                content: "Found a bug".to_string(),
+                timestamp: "2026-12-01T00:00:05Z".to_string(),
+            },
+        )
+        .await;
+
+    let drained = state.take_missed_messages(555).await;
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].username, "alice");
+    assert_eq!(drained[1].content, "Found a bug");
+
+    let drained_again = state.take_missed_messages(555).await;
+    assert!(drained_again.is_empty());
 }

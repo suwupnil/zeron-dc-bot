@@ -206,7 +206,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config {
             session_storage_path: dir.path().join("sessions.json"),
-            sqlite_db_path: dir.path().join("zeron.db"),
+            sqlite_db_path: dir.path().join("sidnorez.db"),
             dashboard_secret: "super-secret-dashboard-token".to_string(),
             ..Default::default()
         };
@@ -241,7 +241,7 @@ mod tests {
             .unwrap();
         assert_eq!(spa_resp.status(), StatusCode::OK);
         let html = spa_resp.text().await.unwrap();
-        assert!(html.contains("Zeron Control Dashboard"));
+        assert!(html.contains("Sidnorez Control Dashboard"));
         assert!(!html.contains("super-secret-dashboard-token"));
 
         // 2. Protected endpoints reject missing or wrong Bearer token with 401

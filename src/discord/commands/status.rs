@@ -42,7 +42,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
             };
 
             format!(
-                "📊 **Zeron Session Status**\n\
+                "📊 **Sidnorez Session Status**\n\
                  - **Chat ID:** `{}`\n\
                  - **Origin:** {}\n\
                  - **Monitoring:** {}\n\
@@ -65,7 +65,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
             )
         }
         None => {
-            "ℹ️ No Zeron session linked to this channel yet.\n\
+            "ℹ️ No Sidnorez session linked to this channel yet.\n\
              Use `/spawn <directory>` to start a project session, or @mention the bot to start a casual conversation.".to_string()
         }
     };

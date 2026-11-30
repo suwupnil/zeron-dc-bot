@@ -63,15 +63,15 @@ jobs:
         if: matrix.os != 'windows-latest'
         shell: bash
         run: |
-          BIN_NAME="zeron-dc-bot"
+          BIN_NAME="sidnorez"
           REF_NAME="${{ github.ref_name || 'latest' }}"
           REF_NAME="${REF_NAME//\//-}"
-          ARCHIVE_VERSIONED="zeron-dc-bot-${REF_NAME}-${{ matrix.target }}.tar.gz"
-          ARCHIVE_GENERIC="zeron-dc-bot-${{ matrix.target }}.tar.gz"
+          ARCHIVE_VERSIONED="sidnorez-${REF_NAME}-${{ matrix.target }}.tar.gz"
+          ARCHIVE_GENERIC="sidnorez-${{ matrix.target }}.tar.gz"
           cd "target/${{ matrix.target }}/release"
           chmod +x "${BIN_NAME}"
-          cp "$GITHUB_WORKSPACE/magpie/zeron-dc-bot.agent.mjs" "zeron-dc-bot.agent.mjs"
-          tar -czvf "${ARCHIVE_VERSIONED}" "${BIN_NAME}" "zeron-dc-bot.agent.mjs"
+          cp "$GITHUB_WORKSPACE/magpie/sidnorez.agent.mjs" "sidnorez.agent.mjs"
+          tar -czvf "${ARCHIVE_VERSIONED}" "${BIN_NAME}" "sidnorez.agent.mjs"
           cp "${ARCHIVE_VERSIONED}" "${ARCHIVE_GENERIC}"
           shasum -a 256 "${ARCHIVE_VERSIONED}" > "${ARCHIVE_VERSIONED}.sha256"
           shasum -a 256 "${ARCHIVE_GENERIC}" > "${ARCHIVE_GENERIC}.sha256"
@@ -82,14 +82,14 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: bash
         run: |
-          BIN_NAME="zeron-dc-bot.exe"
+          BIN_NAME="sidnorez.exe"
           REF_NAME="${{ github.ref_name || 'latest' }}"
           REF_NAME="${REF_NAME//\//-}"
-          ARCHIVE_VERSIONED="zeron-dc-bot-${REF_NAME}-${{ matrix.target }}.zip"
-          ARCHIVE_GENERIC="zeron-dc-bot-${{ matrix.target }}.zip"
+          ARCHIVE_VERSIONED="sidnorez-${REF_NAME}-${{ matrix.target }}.zip"
+          ARCHIVE_GENERIC="sidnorez-${{ matrix.target }}.zip"
           cd "target/${{ matrix.target }}/release"
-          cp "$GITHUB_WORKSPACE/magpie/zeron-dc-bot.agent.mjs" "zeron-dc-bot.agent.mjs"
-          7z a "${ARCHIVE_VERSIONED}" "${BIN_NAME}" "zeron-dc-bot.agent.mjs"
+          cp "$GITHUB_WORKSPACE/magpie/sidnorez.agent.mjs" "sidnorez.agent.mjs"
+          7z a "${ARCHIVE_VERSIONED}" "${BIN_NAME}" "sidnorez.agent.mjs"
           cp "${ARCHIVE_VERSIONED}" "${ARCHIVE_GENERIC}"
           shasum -a 256 "${ARCHIVE_VERSIONED}" > "${ARCHIVE_VERSIONED}.sha256" || certutil -hashfile "${ARCHIVE_VERSIONED}" SHA256 > "${ARCHIVE_VERSIONED}.sha256"
           shasum -a 256 "${ARCHIVE_GENERIC}" > "${ARCHIVE_GENERIC}.sha256" || certutil -hashfile "${ARCHIVE_GENERIC}" SHA256 > "${ARCHIVE_GENERIC}.sha256"

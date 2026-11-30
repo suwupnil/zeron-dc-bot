@@ -38,7 +38,6 @@ pub struct Config {
     pub magpie_memory_mcp_url: Option<String>,
     pub sqlite_db_path: PathBuf,
     pub internal_http_bind: String,
-    pub mcp_auth_token: String,
     pub dashboard_secret: String,
     pub approval_timeout_secs: u64,
     pub github_token: Option<String>,
@@ -81,9 +80,8 @@ impl Default for Config {
             magpie_gateway_url: "http://127.0.0.1:3425/v1".to_string(),
             magpie_gateway_key: None,
             magpie_memory_mcp_url: None,
-            sqlite_db_path: PathBuf::from("./zeron.db"),
+            sqlite_db_path: PathBuf::from("./sidnorez.db"),
             internal_http_bind: "127.0.0.1:7690".to_string(),
-            mcp_auth_token: "test-mcp-token".to_string(),
             dashboard_secret: "test-dashboard-secret".to_string(),
             approval_timeout_secs: 300,
             github_token: None,
@@ -246,13 +244,10 @@ impl Config {
                 let expanded = shellexpand::tilde(&s);
                 PathBuf::from(expanded.as_ref())
             })
-            .unwrap_or_else(|| PathBuf::from("./zeron.db"));
+            .unwrap_or_else(|| PathBuf::from("./sidnorez.db"));
 
         let internal_http_bind =
             non_empty_env("INTERNAL_HTTP_BIND").unwrap_or_else(|| "127.0.0.1:7690".to_string());
-
-        let mcp_auth_token =
-            non_empty_env("MCP_AUTH_TOKEN").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let dashboard_secret =
             non_empty_env("DASHBOARD_SECRET").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -303,7 +298,6 @@ impl Config {
             magpie_memory_mcp_url,
             sqlite_db_path,
             internal_http_bind,
-            mcp_auth_token,
             dashboard_secret,
             approval_timeout_secs,
             github_token,
@@ -483,7 +477,6 @@ mod tests {
             "MAGPIE_GATEWAY_KEY",
             "SQLITE_DB_PATH",
             "INTERNAL_HTTP_BIND",
-            "MCP_AUTH_TOKEN",
             "DASHBOARD_SECRET",
             "APPROVAL_TIMEOUT_SECS",
             "GITHUB_TOKEN",
@@ -495,20 +488,17 @@ mod tests {
         let cfg = Config::from_env_no_dotenv().expect("v2 defaults should parse");
         assert!(cfg.magpie_gateway_url.ends_with("/v1"));
         assert_eq!(cfg.magpie_gateway_key, None);
-        assert_eq!(cfg.sqlite_db_path, PathBuf::from("./zeron.db"));
+        assert_eq!(cfg.sqlite_db_path, PathBuf::from("./sidnorez.db"));
         assert_eq!(cfg.internal_http_bind, "127.0.0.1:7690");
-        assert!(!cfg.mcp_auth_token.is_empty());
         assert!(!cfg.dashboard_secret.is_empty());
-        assert_ne!(cfg.mcp_auth_token, cfg.dashboard_secret);
         assert_eq!(cfg.approval_timeout_secs, 300);
         assert_eq!(cfg.github_token, None);
         assert_eq!(cfg.github_repo, None);
 
         std::env::set_var("MAGPIE_GATEWAY_URL", "http://127.0.0.1:4444");
         std::env::set_var("MAGPIE_GATEWAY_KEY", "magpie-key-123");
-        std::env::set_var("SQLITE_DB_PATH", "/tmp/custom-zeron.db");
+        std::env::set_var("SQLITE_DB_PATH", "/tmp/custom-sidnorez.db");
         std::env::set_var("INTERNAL_HTTP_BIND", "127.0.0.1:7777");
-        std::env::set_var("MCP_AUTH_TOKEN", "mcp-secret");
         std::env::set_var("DASHBOARD_SECRET", "dash-secret");
         std::env::set_var("APPROVAL_TIMEOUT_SECS", "120");
         std::env::set_var("GITHUB_TOKEN", "ghp_test");
@@ -522,10 +512,9 @@ mod tests {
         );
         assert_eq!(
             overridden.sqlite_db_path,
-            PathBuf::from("/tmp/custom-zeron.db")
+            PathBuf::from("/tmp/custom-sidnorez.db")
         );
         assert_eq!(overridden.internal_http_bind, "127.0.0.1:7777");
-        assert_eq!(overridden.mcp_auth_token, "mcp-secret");
         assert_eq!(overridden.dashboard_secret, "dash-secret");
         assert_eq!(overridden.approval_timeout_secs, 120);
         assert_eq!(overridden.github_token.as_deref(), Some("ghp_test"));
@@ -540,7 +529,6 @@ mod tests {
             "MAGPIE_GATEWAY_KEY",
             "SQLITE_DB_PATH",
             "INTERNAL_HTTP_BIND",
-            "MCP_AUTH_TOKEN",
             "DASHBOARD_SECRET",
             "APPROVAL_TIMEOUT_SECS",
             "GITHUB_TOKEN",
@@ -555,7 +543,7 @@ mod tests {
         let def = Config::default();
         assert_eq!(def.default_harness, "rig");
         assert_eq!(def.magpie_gateway_url, "http://127.0.0.1:3425/v1");
-        assert_eq!(def.sqlite_db_path, PathBuf::from("./zeron.db"));
+        assert_eq!(def.sqlite_db_path, PathBuf::from("./sidnorez.db"));
         assert_eq!(def.internal_http_bind, "127.0.0.1:7690");
         assert_eq!(def.approval_timeout_secs, 300);
 

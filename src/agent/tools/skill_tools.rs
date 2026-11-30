@@ -99,7 +99,7 @@ impl Tool for SkillReadTool {
             PathBuf::from(format!("{home}/.gemini/antigravity-cli/builtin/skills")),
             PathBuf::from(format!("{home}/.gemini/config/skills")),
             PathBuf::from(format!("{home}/.hermes/hermes-agent/skills")),
-            PathBuf::from(format!("{home}/.zeron/skills")),
+            PathBuf::from(format!("{home}/.sidnorez/skills")),
             PathBuf::from(format!("{home}/.config/skills")),
             PathBuf::from(format!("{home}/.codex/skills")),
         ];

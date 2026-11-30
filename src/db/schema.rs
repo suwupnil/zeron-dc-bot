@@ -56,7 +56,7 @@ const V1_MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     channel_id          INTEGER PRIMARY KEY,
     chat_id             TEXT NOT NULL,
-    backend             TEXT NOT NULL DEFAULT 'zeron',
+    backend             TEXT NOT NULL DEFAULT 'rig',
     kind                TEXT NOT NULL DEFAULT 'chat',
     parent_chat_id      TEXT,
     parent_channel_id   INTEGER,
@@ -159,5 +159,31 @@ CREATE TABLE IF NOT EXISTS github_sync_state (
     payload_json    TEXT NOT NULL,
     synced_at       INTEGER NOT NULL,
     PRIMARY KEY (repo, kind, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS discord_users (
+    user_id         INTEGER PRIMARY KEY,
+    username        TEXT NOT NULL,
+    global_name     TEXT,
+    is_bot          INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guild_members (
+    guild_id        INTEGER NOT NULL,
+    user_id         INTEGER NOT NULL,
+    nickname        TEXT,
+    roles           TEXT NOT NULL DEFAULT '',
+    is_owner        INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS guild_info (
+    guild_id        INTEGER PRIMARY KEY,
+    name            TEXT NOT NULL,
+    owner_id        INTEGER NOT NULL,
+    description     TEXT,
+    updated_at      INTEGER NOT NULL
 );
 "#;
