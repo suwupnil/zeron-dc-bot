@@ -359,7 +359,8 @@ impl RigNativeBackend {
                  - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
                  - write_file, edit_file, workspace_organise, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
                  - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) to recall or store cross-agent persistent memory.\n\
-                 - Use skill_read when you need the full SKILL.md instructions for an available skill.",
+                 - Use skill_read when you need the full SKILL.md instructions for an available skill.\n\
+                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value) or monospace code blocks.",
                 workspace_root.display(),
                 session.chat_id,
                 discord_context
@@ -372,7 +373,8 @@ impl RigNativeBackend {
                  Guidelines:\n\
                  - Respond naturally and concisely.\n\
                  - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) when asked to recall or store persistent memory.\n\
-                 - Use skill_read when you need instructions for an available skill.",
+                 - Use skill_read when you need instructions for an available skill.\n\
+                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value) or monospace code blocks.",
                 session.chat_id, discord_context
             )
         };
