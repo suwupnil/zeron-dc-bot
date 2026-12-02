@@ -147,6 +147,17 @@ impl AppState {
         if let Some(ref memory_mcp_url) = config.magpie_memory_mcp_url {
             rig_backend = rig_backend
                 .with_mcp_endpoint(memory_mcp_url.clone(), config.magpie_gateway_key.clone());
+            if let Some(mcp_base) = memory_mcp_url.strip_suffix("/memory") {
+                rig_backend = rig_backend
+                    .with_mcp_endpoint(
+                        format!("{}/web-search", mcp_base),
+                        config.magpie_gateway_key.clone(),
+                    )
+                    .with_mcp_endpoint(
+                        format!("{}/image", mcp_base),
+                        config.magpie_gateway_key.clone(),
+                    );
+            }
         }
         if !config.discord_token.trim().is_empty() {
             rig_backend = rig_backend

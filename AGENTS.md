@@ -234,7 +234,7 @@ This automatically downloads prebuilt GitHub Actions binaries, provides an inter
 #### Release Artifacts & Cross-Compilation
 `.github/workflows/release.yml` builds the `sidnorez` binary for 5 targets (`x86_64`/`aarch64` Linux, macOS, Windows) on push to `main`, on `v*` tags, or via `workflow_dispatch`. Each artifact is published as `sidnorez-<target>.tar.gz` (or `.zip` on Windows) bundled with `sidnorez.agent.mjs` and `.sha256` checksums under the `binary-<target>` Actions artifact / GitHub Release.
 
-**Policy: do not compile Rust on the production VM.** Iterate locally (`cargo test`, `cargo run`), trigger the release workflow, then install the artifact on the VM with `scripts/install.sh` or by extracting the tarball over the existing binary.
+**Policy: do not compile Rust on the production VM, and do not deploy to the VM unless the user explicitly asks.** All testing and iteration runs locally on the dev Mac (`cargo test`, `cargo run` against local Magpie at `127.0.0.1:3425` and Discord `#test`). During local E2E runs, stop `sidnorez.service` on the VM first so two instances don't collide on the Discord Gateway, then restart it afterward. VM deployment happens only via an explicit user request: trigger the release workflow, download the `aarch64-unknown-linux-gnu` artifact, and install it on the VM.
 
 #### Service Management
 ```bash

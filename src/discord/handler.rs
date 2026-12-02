@@ -2,8 +2,8 @@ use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
 use crate::dashboard::DashboardEvent;
 use crate::db::NewMessage;
 use crate::discord::commands::{
-    close, effort, help, interrupt, magpie, mcp, model, open, resume, skills, spawn, status,
-    terminal,
+    close, effort, help, interrupt, magpie, mcp, model, open, preview, research, resume, skills,
+    spawn, status, terminal,
 };
 use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
@@ -336,6 +336,8 @@ impl EventHandler for Handler {
             magpie::register(),
             terminal::register(),
             open::register(),
+            preview::register(),
+            research::register(),
             status::register(),
             interrupt::register(),
             help::register(),
@@ -487,10 +489,18 @@ impl EventHandler for Handler {
                 );
                 let start_time = std::time::Instant::now();
 
-                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open if no session is linked
+                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open, /preview, /research if no session is linked
                 let requires_session = !matches!(
                     cmd_name,
-                    "spawn" | "resume" | "help" | "magpie" | "terminal" | "launch" | "open"
+                    "spawn"
+                        | "resume"
+                        | "help"
+                        | "magpie"
+                        | "terminal"
+                        | "launch"
+                        | "open"
+                        | "preview"
+                        | "research"
                 );
                 if requires_session {
                     let channel_id = command.channel_id.get();
@@ -526,6 +536,8 @@ impl EventHandler for Handler {
                     "magpie" => magpie::run(&ctx, &command, &self.state).await,
                     "terminal" | "launch" => terminal::run(&ctx, &command, &self.state).await,
                     "open" => open::run(&ctx, &command, &self.state).await,
+                    "preview" => preview::run(&ctx, &command, &self.state).await,
+                    "research" => research::run(&ctx, &command, &self.state).await,
                     "status" => status::run(&ctx, &command, &self.state).await,
                     "interrupt" => interrupt::run(&ctx, &command, &self.state).await,
                     "help" => help::run(&ctx, &command).await,
@@ -699,25 +711,31 @@ impl EventHandler for Handler {
         // Sync user identity, guild info, and channel-allowed members into SQLite
         sync_discord_identity(&ctx, &self.state, &msg, guild_channel_opt).await;
 
+        let is_dm = msg.guild_id.is_none();
+
         let existing_session = self.state.get_session(channel_id).await;
         let is_active = existing_session.as_ref().is_some_and(|s| !s.is_closed);
 
         // If channel is not currently active / monitored
         if !is_active {
-            if is_mentioned && !is_thread {
-                // Requirement 2a: bot is tagged for the first time in a chat (or after /close)
-                // Spawns a casual archived session without any project.
+            if (is_mentioned && !is_thread) || is_dm {
+                // Requirement 2a: bot is tagged for the first time in a chat (or messaged directly in DM)
                 let guild_id = msg.guild_id.map(|g| g.get());
+                let session_label = if is_dm {
+                    format!("dm-{}", msg.author.name)
+                } else {
+                    channel_name.clone()
+                };
                 info!(
-                    "Spawning casual Sidnorez session for channel #{} due to @tag mention",
-                    channel_name
+                    "Spawning casual Sidnorez session for {} (is_dm={})",
+                    session_label, is_dm
                 );
                 if let Err(e) = self
                     .state
-                    .spawn_tag_session(channel_id, &channel_name, guild_id)
+                    .spawn_tag_session(channel_id, &session_label, guild_id)
                     .await
                 {
-                    error!("Failed to spawn casual tag session: {}", e);
+                    error!("Failed to spawn casual tag/DM session: {}", e);
                     let _ = msg
                         .reply(
                             &ctx.http,
@@ -726,17 +744,18 @@ impl EventHandler for Handler {
                         .await;
                     return;
                 }
-                // Update channel topic with model name on the first line
-                let _ = topic::update_channel_topic(&ctx, channel_id, &self.state).await;
+                if !is_dm {
+                    let _ = topic::update_channel_topic(&ctx, channel_id, &self.state).await;
+                }
             } else {
                 // Not mentioned or thread without session: do not monitor or respond
                 return;
             }
         }
 
-        // If channel IS active, but bot was NOT explicitly mentioned or replied-to:
+        // If channel IS active, but bot was NOT explicitly mentioned or replied-to (and not a DM):
         // Use the decision model (Cloudflare Workers AI or heuristic fallback)
-        if is_active && !is_explicit {
+        if is_active && !is_explicit && !is_dm {
             // Fetch last 10 messages from channel (excluding media, only sending text part)
             let get_msgs = serenity::all::GetMessages::new().limit(10);
             let history = msg
@@ -1270,6 +1289,33 @@ impl Handler {
             .as_ref()
             .and_then(|m| m.permissions)
             .is_some_and(|p| p.manage_guild() || p.administrator());
+
+        if let Some(port_str) = custom_id.strip_prefix("sidnorez_launch_preview:") {
+            if let Ok(port) = port_str.trim().parse::<u16>() {
+                let _ = crate::discord::commands::terminal::notify_worker_preview_mode(
+                    &self.state,
+                    component.channel_id.get(),
+                    port,
+                )
+                .await;
+                if component
+                    .create_response(&ctx.http, CreateInteractionResponse::LaunchActivity)
+                    .await
+                    .is_err()
+                {
+                    let msg = CreateInteractionResponseMessage::new()
+                        .content(format!(
+                            "🌐 Preview proxy ready for `localhost:{}`. Run `/preview port:{}` to open in Discord Activity.",
+                            port, port
+                        ))
+                        .ephemeral(true);
+                    let _ = component
+                        .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                        .await;
+                }
+            }
+            return;
+        }
 
         if let Some(id) = custom_id
             .strip_prefix("v2:approve:")

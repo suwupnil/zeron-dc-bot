@@ -699,6 +699,195 @@ impl Tool for WorkspaceOrganiseTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// copy_file (Gated)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CopyFileArgs {
+    /// Existing source file path inside the workspace.
+    pub from: String,
+    /// Destination file path inside the workspace.
+    pub to: String,
+}
+
+#[derive(Clone)]
+pub struct CopyFileTool {
+    ctx: ToolExecutionContext,
+}
+
+impl CopyFileTool {
+    pub fn new(ctx: ToolExecutionContext) -> Self {
+        Self { ctx }
+    }
+}
+
+impl Tool for CopyFileTool {
+    const NAME: &'static str = "copy_file";
+    type Args = CopyFileArgs;
+    type Output = String;
+    type Error = WorkspaceToolError;
+
+    fn description(&self) -> String {
+        "Copy a file inside the workspace from `from` to `to` (creates parent dirs; requires interactive approval)."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        schema_for_args::<Self::Args>()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        destructive_annotations()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let src = resolve_scoped_path(&self.ctx.workspace_root, &args.from, true)?;
+        if !src.is_file() {
+            return Err(WorkspaceToolError::InvalidPath(format!(
+                "Source '{}' is not a regular file",
+                args.from
+            )));
+        }
+        let dst = resolve_scoped_path(&self.ctx.workspace_root, &args.to, false)?;
+
+        request_gated_approval(
+            &self.ctx,
+            Self::NAME,
+            &format!("Copy `{}` -> `{}`", args.from, args.to),
+            None,
+        )
+        .await?;
+
+        if let Some(parent) = dst.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                WorkspaceToolError::Execution(format!(
+                    "Failed to create parent dir '{}': {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+        let bytes = tokio::fs::copy(&src, &dst).await.map_err(|e| {
+            WorkspaceToolError::Execution(format!(
+                "Failed to copy '{}' -> '{}': {}",
+                args.from, args.to, e
+            ))
+        })?;
+
+        Ok(format!(
+            "Copied `{}` -> `{}` ({} bytes)",
+            args.from, args.to, bytes
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// delete_file (Gated)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteFileArgs {
+    /// Path to a file (or directory when recursive=true) inside the workspace to delete.
+    pub path: String,
+    /// Allow deleting non-empty directories recursively (default: false).
+    pub recursive: Option<bool>,
+}
+
+#[derive(Clone)]
+pub struct DeleteFileTool {
+    ctx: ToolExecutionContext,
+}
+
+impl DeleteFileTool {
+    pub fn new(ctx: ToolExecutionContext) -> Self {
+        Self { ctx }
+    }
+}
+
+impl Tool for DeleteFileTool {
+    const NAME: &'static str = "delete_file";
+    type Args = DeleteFileArgs;
+    type Output = String;
+    type Error = WorkspaceToolError;
+
+    fn description(&self) -> String {
+        "Delete a file (or directory when recursive=true) inside the workspace (requires interactive approval)."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        schema_for_args::<Self::Args>()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        destructive_annotations()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let target = resolve_scoped_path(&self.ctx.workspace_root, &args.path, true)?;
+        let canonical_root = std::fs::canonicalize(&self.ctx.workspace_root).map_err(|e| {
+            WorkspaceToolError::Execution(format!("Workspace root inaccessible: {}", e))
+        })?;
+        if target == canonical_root {
+            return Err(WorkspaceToolError::Denied(
+                "Refusing to delete the workspace root directory".to_string(),
+            ));
+        }
+
+        request_gated_approval(
+            &self.ctx,
+            Self::NAME,
+            &format!(
+                "Delete `{}`{}",
+                args.path,
+                if args.recursive.unwrap_or(false) {
+                    " (recursive)"
+                } else {
+                    ""
+                }
+            ),
+            None,
+        )
+        .await?;
+
+        if target.is_dir() {
+            if args.recursive.unwrap_or(false) {
+                tokio::fs::remove_dir_all(&target).await.map_err(|e| {
+                    WorkspaceToolError::Execution(format!(
+                        "Failed to delete directory '{}': {}",
+                        args.path, e
+                    ))
+                })?;
+            } else {
+                tokio::fs::remove_dir(&target).await.map_err(|e| {
+                    WorkspaceToolError::Execution(format!(
+                        "Failed to remove empty directory '{}': {}",
+                        args.path, e
+                    ))
+                })?;
+            }
+        } else {
+            tokio::fs::remove_file(&target).await.map_err(|e| {
+                WorkspaceToolError::Execution(format!(
+                    "Failed to delete file '{}': {}",
+                    args.path, e
+                ))
+            })?;
+        }
+
+        Ok(format!("Deleted `{}`", args.path))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,7 +1004,7 @@ mod tests {
             )
             .await
             .unwrap();
-        EditFileTool::new(approved_ctx)
+        EditFileTool::new(approved_ctx.clone())
             .call(
                 &mut tc,
                 EditFileArgs {
@@ -831,5 +1020,32 @@ mod tests {
             std::fs::read_to_string(tmp.path().join("test.txt")).unwrap(),
             "hello rust"
         );
+
+        CopyFileTool::new(approved_ctx.clone())
+            .call(
+                &mut tc,
+                CopyFileArgs {
+                    from: "test.txt".to_string(),
+                    to: "nested/test_copy.txt".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("nested/test_copy.txt")).unwrap(),
+            "hello rust"
+        );
+
+        DeleteFileTool::new(approved_ctx)
+            .call(
+                &mut tc,
+                DeleteFileArgs {
+                    path: "test.txt".to_string(),
+                    recursive: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!tmp.path().join("test.txt").exists());
     }
 }

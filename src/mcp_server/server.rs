@@ -8,11 +8,14 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
 use serenity::all::{
-    AutoArchiveDuration, ChannelId, ChannelType, CreateChannel, CreateScheduledEvent, CreateThread,
-    EditRole, ForumTag, GuildId, Http, MessageId, Permissions, RoleId, ScheduledEventType,
-    Timestamp, UserId,
+    AutoArchiveDuration, ChannelId, ChannelType, CreateAttachment, CreateChannel, CreateMessage,
+    CreateScheduledEvent, CreateThread, EditChannel, EditMessage, EditProfile, EditRole, ForumTag,
+    GetMessages, GuildId, Http, MessageId, MessageReference, Permissions, ReactionType, RoleId,
+    ScheduledEventType, Timestamp, UserId,
 };
 use tracing::warn;
+
+const MAX_DISCORD_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024; // 20 MB
 
 use crate::bridge::{ApprovalDecision, InteractionBridge, ModalField};
 use crate::db::DbStore;
@@ -24,8 +27,8 @@ use crate::discord::formatter::MessageChunker;
 
 use super::types::*;
 
-/// Embedded `rmcp 3.12.0` MCP server exposing Discord Server Control, Memory/Skills,
-/// Mid-Turn Modal Bridge, and Two-Tier Safety Rail approval tools.
+/// Embedded `rmcp 3.12.0` MCP server exposing Discord Server Control, Skills,
+/// Mid-Turn Modal Bridge, Localhost Preview, DMs, Identity, and Two-Tier Safety Rail approval tools.
 #[derive(Clone)]
 pub struct DiscordControlServer {
     http: Arc<Http>,
@@ -33,6 +36,8 @@ pub struct DiscordControlServer {
     db: DbStore,
     tool_router: ToolRouter<Self>,
     skip_discord_post: bool,
+    magpie_url: Option<String>,
+    update_secret: Option<String>,
 }
 
 impl DiscordControlServer {
@@ -43,7 +48,19 @@ impl DiscordControlServer {
             db,
             tool_router: Self::tool_router(),
             skip_discord_post: false,
+            magpie_url: None,
+            update_secret: None,
         }
+    }
+
+    pub fn with_worker_config(
+        mut self,
+        magpie_url: Option<String>,
+        update_secret: Option<String>,
+    ) -> Self {
+        self.magpie_url = magpie_url;
+        self.update_secret = update_secret;
+        self
     }
 
     /// Skip posting Discord Components V2 cards over HTTP (for offline integration tests).
@@ -305,19 +322,44 @@ impl DiscordControlServer {
     }
 
     #[tool(
-        description = "Send a plain text/markdown message to a Discord channel or thread (chunked safely under 2000 chars)."
+        description = "Send a text/markdown message to a Discord channel or thread (chunked under 2000 chars), with optional <20MB file attachments and optional reply target."
     )]
     async fn discord_send_message(
         &self,
         Parameters(params): Parameters<SendMessageParams>,
     ) -> Result<CallToolResult, McpError> {
-        let chunks = MessageChunker::split_message(&params.content, 1950);
+        let attachment_paths = params.attachment_paths.unwrap_or_default();
+        let attachments = load_attachments_under_20mb(&attachment_paths).await?;
+
+        let chunks = if params.content.trim().is_empty() {
+            vec![String::new()]
+        } else {
+            MessageChunker::split_message(&params.content, 1950)
+        };
         let channel_id = ChannelId::new(params.channel_id);
         let mut message_ids = Vec::with_capacity(chunks.len());
+        let mut attachments_opt = Some(attachments);
 
-        for chunk in chunks {
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let mut msg_builder = CreateMessage::new();
+            if !chunk.trim().is_empty() {
+                msg_builder = msg_builder.content(chunk);
+            }
+            if i == 0 {
+                if let Some(reply_id) = params.reply_to_message_id {
+                    msg_builder = msg_builder.reference_message(MessageReference::from((
+                        channel_id,
+                        MessageId::new(reply_id),
+                    )));
+                }
+                if let Some(atts) = attachments_opt.take() {
+                    if !atts.is_empty() {
+                        msg_builder = msg_builder.add_files(atts);
+                    }
+                }
+            }
             let msg = channel_id
-                .say(&self.http, chunk)
+                .send_message(&self.http, msg_builder)
                 .await
                 .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
             message_ids.push(msg.id.get());
@@ -326,6 +368,85 @@ impl DiscordControlServer {
         Self::ok_json(json!({
             "channel_id": params.channel_id,
             "message_ids": message_ids,
+            "attachments_sent": attachment_paths.len(),
+        }))
+    }
+
+    #[tool(
+        description = "Send a local file (< 20MB, such as a generated image, chart, or markdown report) to a Discord channel or thread with an optional caption."
+    )]
+    async fn discord_send_file(
+        &self,
+        Parameters(params): Parameters<SendFileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let atts = load_attachments_under_20mb(std::slice::from_ref(&params.file_path)).await?;
+        let mut msg_builder = CreateMessage::new().add_files(atts);
+        if let Some(cap) = params.caption.as_deref().filter(|s| !s.trim().is_empty()) {
+            let trimmed = if cap.len() > 1950 { &cap[..1950] } else { cap };
+            msg_builder = msg_builder.content(trimmed);
+        }
+        let msg = ChannelId::new(params.channel_id)
+            .send_message(&self.http, msg_builder)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "message_id": msg.id.get(),
+            "file_path": params.file_path,
+        }))
+    }
+
+    #[tool(
+        description = "Send a private Direct Message (DM) to any Discord user by user_id, with optional <20MB file attachments."
+    )]
+    async fn discord_send_dm(
+        &self,
+        Parameters(params): Parameters<SendDmParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let attachment_paths = params.attachment_paths.unwrap_or_default();
+        let attachments = load_attachments_under_20mb(&attachment_paths).await?;
+
+        let dm_channel = UserId::new(params.user_id)
+            .create_dm_channel(&self.http)
+            .await
+            .map_err(|e| {
+                McpError::internal_error(format!("Failed to open DM channel: {e}"), None)
+            })?;
+
+        let chunks = if params.content.trim().is_empty() {
+            vec![String::new()]
+        } else {
+            MessageChunker::split_message(&params.content, 1950)
+        };
+        let mut message_ids = Vec::with_capacity(chunks.len());
+        let mut attachments_opt = Some(attachments);
+
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let mut msg_builder = CreateMessage::new();
+            if !chunk.trim().is_empty() {
+                msg_builder = msg_builder.content(chunk);
+            }
+            if i == 0 {
+                if let Some(atts) = attachments_opt.take() {
+                    if !atts.is_empty() {
+                        msg_builder = msg_builder.add_files(atts);
+                    }
+                }
+            }
+            let sent = dm_channel
+                .id
+                .send_message(&self.http, msg_builder)
+                .await
+                .map_err(|e| McpError::internal_error(format!("Failed to send DM: {e}"), None))?;
+            message_ids.push(sent.id.get());
+        }
+
+        Self::ok_json(json!({
+            "user_id": params.user_id,
+            "dm_channel_id": dm_channel.id.get(),
+            "message_ids": message_ids,
+            "attachments_sent": attachment_paths.len(),
         }))
     }
 
@@ -900,6 +1021,903 @@ impl DiscordControlServer {
             "deleted_count": count,
         }))
     }
+
+    #[tool(
+        description = "Read recent chat messages from any accessible Discord channel or thread (includes author name, username, user_id, timestamp, content, attachments, and reactions)."
+    )]
+    async fn discord_read_channel_messages(
+        &self,
+        Parameters(params): Parameters<ReadChannelMessagesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = params.limit.unwrap_or(25).clamp(1, 100);
+        let mut query = GetMessages::new().limit(limit);
+        if let Some(before) = params.before_message_id {
+            query = query.before(MessageId::new(before));
+        }
+
+        let messages = ChannelId::new(params.channel_id)
+            .messages(&self.http, query)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        let items: Vec<Value> = messages
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let atts: Vec<Value> = m
+                    .attachments
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "filename": a.filename,
+                            "url": a.url,
+                            "size": a.size,
+                            "content_type": a.content_type,
+                        })
+                    })
+                    .collect();
+                let reactions: Vec<Value> = m
+                    .reactions
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "emoji": r.reaction_type.to_string(),
+                            "count": r.count,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": m.id.get(),
+                    "author_name": m.author.global_name.as_deref().unwrap_or(&m.author.name),
+                    "username": m.author.name,
+                    "user_id": m.author.id.get(),
+                    "is_bot": m.author.bot,
+                    "timestamp": m.timestamp.to_string(),
+                    "content": m.content,
+                    "attachments": atts,
+                    "reactions": reactions,
+                    "reply_to_message_id": m.referenced_message.as_ref().map(|r| r.id.get()),
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "count": items.len(),
+            "messages": items,
+        }))
+    }
+
+    #[tool(
+        description = "Read private Direct Message (DM) conversation history between the bot and a specific Discord user by user_id."
+    )]
+    async fn discord_read_dm_messages(
+        &self,
+        Parameters(params): Parameters<ReadDmMessagesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = params.limit.unwrap_or(25).clamp(1, 100);
+        let dm_channel = UserId::new(params.user_id)
+            .create_dm_channel(&self.http)
+            .await
+            .map_err(|e| {
+                McpError::internal_error(format!("Failed to open DM channel: {e}"), None)
+            })?;
+
+        let messages = dm_channel
+            .id
+            .messages(&self.http, GetMessages::new().limit(limit))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        let items: Vec<Value> = messages
+            .into_iter()
+            .rev()
+            .map(|m| {
+                json!({
+                    "id": m.id.get(),
+                    "author_name": m.author.global_name.as_deref().unwrap_or(&m.author.name),
+                    "username": m.author.name,
+                    "user_id": m.author.id.get(),
+                    "is_bot": m.author.bot,
+                    "timestamp": m.timestamp.to_string(),
+                    "content": m.content,
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "user_id": params.user_id,
+            "dm_channel_id": dm_channel.id.get(),
+            "count": items.len(),
+            "messages": items,
+        }))
+    }
+
+    #[tool(
+        description = "List active DM sessions stored in SQLite (people the bot has recently talked to in private DMs)."
+    )]
+    async fn discord_list_dm_contacts(&self) -> Result<CallToolResult, McpError> {
+        let sessions = self
+            .db
+            .list_sessions()
+            .await
+            .map_err(|e| McpError::internal_error(format!("Database error: {e}"), None))?;
+
+        let dm_sessions: Vec<Value> = sessions
+            .into_values()
+            .filter(|s| s.guild_id.is_none() && !s.is_closed)
+            .map(|s| {
+                json!({
+                    "dm_channel_id": s.channel_id,
+                    "chat_id": s.chat_id,
+                    "title": s.title,
+                    "last_active_at": s.last_active_at,
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "count": dm_sessions.len(),
+            "dm_sessions": dm_sessions,
+        }))
+    }
+
+    #[tool(
+        description = "Get a comprehensive overview of a Discord server: name, owner, description, member counts, channels, roles, custom emojis, and active threads."
+    )]
+    async fn discord_get_server_overview(
+        &self,
+        Parameters(params): Parameters<GetServerOverviewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let gid = GuildId::new(params.guild_id);
+        let guild = gid
+            .to_partial_guild_with_counts(&self.http)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        let owner_user = guild.owner_id.to_user(&self.http).await.ok();
+        let channels = gid.channels(&self.http).await.unwrap_or_default();
+        let active_threads = gid
+            .get_active_threads(&self.http)
+            .await
+            .map(|t| t.threads)
+            .unwrap_or_default();
+
+        let roles: Vec<Value> = guild
+            .roles
+            .values()
+            .map(|r| json!({ "id": r.id.get(), "name": r.name, "position": r.position }))
+            .collect();
+        let emojis: Vec<Value> = guild
+            .emojis
+            .values()
+            .take(50)
+            .map(|e| json!({ "id": e.id.get(), "name": e.name, "animated": e.animated }))
+            .collect();
+        let channel_summaries: Vec<Value> = channels
+            .values()
+            .map(|c| {
+                json!({
+                    "id": c.id.get(),
+                    "name": c.name,
+                    "kind": format!("{:?}", c.kind),
+                    "topic": c.topic,
+                    "parent_id": c.parent_id.map(|p| p.get()),
+                })
+            })
+            .collect();
+        let thread_summaries: Vec<Value> = active_threads
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id.get(),
+                    "name": t.name,
+                    "parent_id": t.parent_id.map(|p| p.get()),
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "guild_id": guild.id.get(),
+            "name": guild.name,
+            "description": guild.description,
+            "owner": {
+                "id": guild.owner_id.get(),
+                "username": owner_user.as_ref().map(|u| u.name.clone()),
+                "display_name": owner_user.as_ref().and_then(|u| u.global_name.clone()),
+            },
+            "approximate_member_count": guild.approximate_member_count,
+            "approximate_presence_count": guild.approximate_presence_count,
+            "premium_tier": format!("{:?}", guild.premium_tier),
+            "roles_count": roles.len(),
+            "roles": roles,
+            "emojis_count": emojis.len(),
+            "emojis": emojis,
+            "channels_count": channel_summaries.len(),
+            "channels": channel_summaries,
+            "active_threads_count": thread_summaries.len(),
+            "active_threads": thread_summaries,
+        }))
+    }
+
+    #[tool(
+        description = "Get detailed information about a Discord channel or thread (name, topic, slowmode, NSFW, parent category, pinned message count)."
+    )]
+    async fn discord_get_channel_info(
+        &self,
+        Parameters(params): Parameters<GetChannelInfoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let ch_id = ChannelId::new(params.channel_id);
+        let ch = ch_id
+            .to_channel(&self.http)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        let pins_count = ch_id.pins(&self.http).await.map(|p| p.len()).unwrap_or(0);
+
+        match ch {
+            serenity::all::Channel::Guild(gc) => Self::ok_json(json!({
+                "id": gc.id.get(),
+                "guild_id": gc.guild_id.get(),
+                "name": gc.name,
+                "kind": format!("{:?}", gc.kind),
+                "topic": gc.topic,
+                "nsfw": gc.nsfw,
+                "rate_limit_per_user": gc.rate_limit_per_user,
+                "position": gc.position,
+                "parent_id": gc.parent_id.map(|p| p.get()),
+                "pins_count": pins_count,
+            })),
+            serenity::all::Channel::Private(pc) => Self::ok_json(json!({
+                "id": pc.id.get(),
+                "kind": "DM",
+                "recipient": {
+                    "id": pc.recipient.id.get(),
+                    "username": pc.recipient.name,
+                    "display_name": pc.recipient.global_name,
+                },
+                "pins_count": pins_count,
+            })),
+            other => Self::ok_json(json!({
+                "id": params.channel_id,
+                "raw": format!("{:?}", other),
+            })),
+        }
+    }
+
+    #[tool(
+        description = "List members of a Discord server (from Discord REST API when available, combined with SQLite tracked member identities)."
+    )]
+    async fn discord_list_members(
+        &self,
+        Parameters(params): Parameters<ListMembersParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = params.limit.unwrap_or(100).clamp(1, 200) as u64;
+        let gid = GuildId::new(params.guild_id);
+
+        if let Ok(rest_members) = gid.members(&self.http, Some(limit), None).await {
+            let list: Vec<Value> = rest_members
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "user_id": m.user.id.get(),
+                        "username": m.user.name,
+                        "display_name": m.user.global_name,
+                        "nickname": m.nick,
+                        "is_bot": m.user.bot,
+                        "roles": m.roles.iter().map(|r| r.get()).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            return Self::ok_json(json!({
+                "guild_id": params.guild_id,
+                "source": "discord_rest",
+                "count": list.len(),
+                "members": list,
+            }));
+        }
+
+        // Fallback cleanly to SQLite tracked identities if GUILD_MEMBERS intent is restricted
+        let db_members = self
+            .db
+            .list_guild_members(params.guild_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Database error: {e}"), None))?;
+
+        let list: Vec<Value> = db_members
+            .into_iter()
+            .take(limit as usize)
+            .map(|m| {
+                json!({
+                    "user_id": m.user_id,
+                    "username": m.username,
+                    "display_name": m.global_name,
+                    "nickname": m.nickname,
+                    "roles": m.roles,
+                    "is_owner": m.is_owner,
+                    "is_bot": m.is_bot,
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "guild_id": params.guild_id,
+            "source": "sqlite_tracked_members",
+            "count": list.len(),
+            "members": list,
+        }))
+    }
+
+    #[tool(description = "List all active threads in a Discord server.")]
+    async fn discord_list_threads(
+        &self,
+        Parameters(params): Parameters<ListThreadsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let threads = GuildId::new(params.guild_id)
+            .get_active_threads(&self.http)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        let items: Vec<Value> = threads
+            .threads
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "id": t.id.get(),
+                    "name": t.name,
+                    "parent_id": t.parent_id.map(|p| p.get()),
+                    "kind": format!("{:?}", t.kind),
+                    "message_count": t.message_count,
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "guild_id": params.guild_id,
+            "count": items.len(),
+            "threads": items,
+        }))
+    }
+
+    #[tool(description = "React to a Discord message with a Unicode or custom emoji.")]
+    async fn discord_add_reaction(
+        &self,
+        Parameters(params): Parameters<MessageReactionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let reaction = parse_reaction_type(&params.emoji)?;
+        ChannelId::new(params.channel_id)
+            .create_reaction(&self.http, MessageId::new(params.message_id), reaction)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "status": "added",
+            "channel_id": params.channel_id,
+            "message_id": params.message_id,
+            "emoji": params.emoji,
+        }))
+    }
+
+    #[tool(description = "Remove the bot's reaction emoji from a Discord message.")]
+    async fn discord_remove_reaction(
+        &self,
+        Parameters(params): Parameters<MessageReactionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let reaction = parse_reaction_type(&params.emoji)?;
+        ChannelId::new(params.channel_id)
+            .delete_reaction(
+                &self.http,
+                MessageId::new(params.message_id),
+                None,
+                reaction,
+            )
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "status": "removed",
+            "channel_id": params.channel_id,
+            "message_id": params.message_id,
+            "emoji": params.emoji,
+        }))
+    }
+
+    #[tool(description = "Edit one of the bot's own messages in a Discord channel.")]
+    async fn discord_edit_message(
+        &self,
+        Parameters(params): Parameters<EditMessageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut content = params.content.clone();
+        if content.len() > 2000 {
+            content.truncate(1997);
+            content.push_str("...");
+        }
+        let msg = ChannelId::new(params.channel_id)
+            .edit_message(
+                &self.http,
+                MessageId::new(params.message_id),
+                EditMessage::new().content(content),
+            )
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "message_id": msg.id.get(),
+            "edited": true,
+        }))
+    }
+
+    #[tool(
+        description = "Delete a message in Discord (requires Approve/Deny confirmation if deleting another user's message)."
+    )]
+    async fn discord_delete_message(
+        &self,
+        Parameters(params): Parameters<DeleteSingleMessageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let ch = ChannelId::new(params.channel_id);
+        let mid = MessageId::new(params.message_id);
+
+        let is_own = match (
+            ch.message(&self.http, mid).await,
+            self.http.get_current_user().await,
+        ) {
+            (Ok(m), Ok(me)) => m.author.id == me.id,
+            _ => false,
+        };
+
+        if !is_own {
+            let approval_channel = params.approval_channel_id.unwrap_or(params.channel_id);
+            let (request_id, decision) = self
+                .acquire_approval(
+                    approval_channel,
+                    params.authorized_user_id,
+                    "discord_delete_message",
+                    &format!(
+                        "Delete message `{}` in <#{}>",
+                        params.message_id, params.channel_id
+                    ),
+                    None,
+                    None,
+                )
+                .await?;
+            if !decision.is_approved() {
+                let outcome = Self::format_denial(&request_id, &decision);
+                return Self::ok_json(serde_json::to_value(outcome).unwrap_or(Value::Null));
+            }
+        }
+
+        ch.delete_message(&self.http, mid)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "message_id": params.message_id,
+            "deleted": true,
+        }))
+    }
+
+    #[tool(description = "Pin a message in a Discord channel.")]
+    async fn discord_pin_message(
+        &self,
+        Parameters(params): Parameters<PinMessageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ChannelId::new(params.channel_id)
+            .pin(&self.http, MessageId::new(params.message_id))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "message_id": params.message_id,
+            "pinned": true,
+        }))
+    }
+
+    #[tool(description = "Unpin a message in a Discord channel.")]
+    async fn discord_unpin_message(
+        &self,
+        Parameters(params): Parameters<PinMessageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        ChannelId::new(params.channel_id)
+            .unpin(&self.http, MessageId::new(params.message_id))
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "message_id": params.message_id,
+            "pinned": false,
+        }))
+    }
+
+    #[tool(description = "List all pinned messages in a Discord channel.")]
+    async fn discord_get_pinned_messages(
+        &self,
+        Parameters(params): Parameters<GetChannelInfoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let pins = ChannelId::new(params.channel_id)
+            .pins(&self.http)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        let items: Vec<Value> = pins
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "id": m.id.get(),
+                    "author": m.author.name,
+                    "content": m.content,
+                    "timestamp": m.timestamp.to_string(),
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "count": items.len(),
+            "pins": items,
+        }))
+    }
+
+    #[tool(
+        description = "[GATED] Assign a role to a guild member after explicit Approve/Deny confirmation."
+    )]
+    async fn discord_assign_role(
+        &self,
+        Parameters(params): Parameters<MemberRoleParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let summary = format!(
+            "Assign role `<@&{}>` to `<@{}>` in guild `{}`",
+            params.role_id, params.user_id, params.guild_id
+        );
+        let (request_id, decision) = self
+            .acquire_approval(
+                params.approval_channel_id,
+                params.authorized_user_id,
+                "discord_assign_role",
+                &summary,
+                params.reason.clone(),
+                params.ttl_secs,
+            )
+            .await?;
+
+        if !decision.is_approved() {
+            let outcome = Self::format_denial(&request_id, &decision);
+            return Self::ok_json(serde_json::to_value(outcome).unwrap_or(Value::Null));
+        }
+
+        self.http
+            .add_member_role(
+                GuildId::new(params.guild_id),
+                UserId::new(params.user_id),
+                RoleId::new(params.role_id),
+                params.reason.as_deref(),
+            )
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "status": "executed",
+            "request_id": request_id,
+            "user_id": params.user_id,
+            "role_id": params.role_id,
+        }))
+    }
+
+    #[tool(
+        description = "[GATED] Remove a role from a guild member after explicit Approve/Deny confirmation."
+    )]
+    async fn discord_remove_role(
+        &self,
+        Parameters(params): Parameters<MemberRoleParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let summary = format!(
+            "Remove role `<@&{}>` from `<@{}>` in guild `{}`",
+            params.role_id, params.user_id, params.guild_id
+        );
+        let (request_id, decision) = self
+            .acquire_approval(
+                params.approval_channel_id,
+                params.authorized_user_id,
+                "discord_remove_role",
+                &summary,
+                params.reason.clone(),
+                params.ttl_secs,
+            )
+            .await?;
+
+        if !decision.is_approved() {
+            let outcome = Self::format_denial(&request_id, &decision);
+            return Self::ok_json(serde_json::to_value(outcome).unwrap_or(Value::Null));
+        }
+
+        self.http
+            .remove_member_role(
+                GuildId::new(params.guild_id),
+                UserId::new(params.user_id),
+                RoleId::new(params.role_id),
+                params.reason.as_deref(),
+            )
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "status": "executed",
+            "request_id": request_id,
+            "user_id": params.user_id,
+            "role_id": params.role_id,
+        }))
+    }
+
+    #[tool(
+        description = "[GATED] Edit a Discord channel's name, topic, or slowmode delay after Approve/Deny confirmation."
+    )]
+    async fn discord_edit_channel(
+        &self,
+        Parameters(params): Parameters<EditChannelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let approval_channel = params.approval_channel_id.unwrap_or(params.channel_id);
+        let summary = format!("Edit channel <#{}> settings", params.channel_id);
+        let (request_id, decision) = self
+            .acquire_approval(
+                approval_channel,
+                params.authorized_user_id,
+                "discord_edit_channel",
+                &summary,
+                params.reason.clone(),
+                params.ttl_secs,
+            )
+            .await?;
+
+        if !decision.is_approved() {
+            let outcome = Self::format_denial(&request_id, &decision);
+            return Self::ok_json(serde_json::to_value(outcome).unwrap_or(Value::Null));
+        }
+
+        let mut builder = EditChannel::new();
+        if let Some(ref name) = params.name {
+            builder = builder.name(name);
+        }
+        if let Some(ref topic) = params.topic {
+            builder = builder.topic(topic);
+        }
+        if let Some(slowmode) = params.rate_limit_per_user {
+            builder = builder.rate_limit_per_user(slowmode);
+        }
+        if let Some(ref reason) = params.reason {
+            builder = builder.audit_log_reason(reason);
+        }
+
+        let ch = ChannelId::new(params.channel_id)
+            .edit(&self.http, builder)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "status": "executed",
+            "request_id": request_id,
+            "channel_id": ch.id.get(),
+            "name": ch.name,
+            "topic": ch.topic,
+        }))
+    }
+
+    #[tool(description = "Change the bot's nickname in a specific Discord server (guild).")]
+    async fn discord_update_bot_nickname(
+        &self,
+        Parameters(params): Parameters<UpdateBotNicknameParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let nick = params
+            .nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        GuildId::new(params.guild_id)
+            .edit_nickname(&self.http, nick)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "guild_id": params.guild_id,
+            "nickname": nick,
+            "updated": true,
+        }))
+    }
+
+    #[tool(
+        description = "[GATED] Change the bot's global Discord username and/or avatar (PFP) from a local image file or http(s) URL."
+    )]
+    async fn discord_update_bot_profile(
+        &self,
+        Parameters(params): Parameters<UpdateBotProfileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if params.username.is_none() && params.avatar_path_or_url.is_none() {
+            return Self::err_text("Provide at least `username` or `avatar_path_or_url`.");
+        }
+
+        let summary = format!(
+            "Update bot global profile (username: {:?}, avatar: {:?})",
+            params.username, params.avatar_path_or_url
+        );
+        let (request_id, decision) = self
+            .acquire_approval(
+                params.approval_channel_id,
+                params.authorized_user_id,
+                "discord_update_bot_profile",
+                &summary,
+                None,
+                params.ttl_secs,
+            )
+            .await?;
+
+        if !decision.is_approved() {
+            let outcome = Self::format_denial(&request_id, &decision);
+            return Self::ok_json(serde_json::to_value(outcome).unwrap_or(Value::Null));
+        }
+
+        let mut profile = EditProfile::new();
+        if let Some(ref uname) = params.username {
+            profile = profile.username(uname.trim());
+        }
+        if let Some(ref avatar_src) = params.avatar_path_or_url {
+            let trimmed = avatar_src.trim();
+            let attachment = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                CreateAttachment::url(&self.http, trimmed)
+                    .await
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Failed to fetch avatar URL: {e}"), None)
+                    })?
+            } else {
+                load_single_attachment(trimmed, 8 * 1024 * 1024).await?
+            };
+            profile = profile.avatar(&attachment);
+        }
+
+        let updated = self
+            .http
+            .edit_profile(&profile)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+
+        Self::ok_json(json!({
+            "status": "executed",
+            "request_id": request_id,
+            "username": updated.name,
+            "avatar_url": updated.avatar_url(),
+        }))
+    }
+
+    #[tool(
+        description = "Open any localhost web server port (1024-65535) on the VM as a webview Discord Activity! Configures preview routing and posts an interactive Launch Preview button in the channel."
+    )]
+    async fn discord_open_localhost_preview(
+        &self,
+        Parameters(params): Parameters<OpenLocalhostPreviewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if params.port < 1024 {
+            return Self::err_text("Port must be between 1024 and 65535.");
+        }
+
+        let worker_synced = if self.magpie_url.is_some() && self.update_secret.is_some() {
+            let client = reqwest::Client::new();
+            match crate::discord::commands::terminal::notify_worker_preview_mode_client(
+                &client,
+                self.magpie_url.as_deref(),
+                self.update_secret.as_deref(),
+                params.channel_id,
+                params.port,
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("Worker preview sync warning: {}", e);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        let title = params
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Localhost Web Preview");
+
+        let card = ComponentsV2Payload::new(vec![Container::new(vec![
+            TextDisplay::new(format!(
+                "### 🌐 {}\nLocal web server on `http://127.0.0.1:{}` is ready to view inside Discord.\nClick the button below or run `/preview port:{}`.",
+                title, params.port, params.port
+            ))
+            .into(),
+            Separator::divider().into(),
+            ActionRow::new(vec![Button::new(
+                ButtonStyle::Primary,
+                format!("sidnorez_launch_preview:{}", params.port),
+                format!("🌐 Open localhost:{}", params.port),
+            )
+            .into()])
+            .into(),
+        ])
+        .accent_color(0x5865F2)
+        .into()]);
+
+        if !self.skip_discord_post {
+            let _ = components_v2::send_v2_message(
+                &self.http,
+                ChannelId::new(params.channel_id),
+                &card,
+            )
+            .await
+            .map_err(|e| McpError::internal_error(format!("Discord API error: {e}"), None))?;
+        }
+
+        Self::ok_json(json!({
+            "channel_id": params.channel_id,
+            "port": params.port,
+            "worker_synced": worker_synced,
+            "status": "preview_ready",
+        }))
+    }
+}
+
+async fn load_single_attachment(
+    raw_path: &str,
+    max_bytes: u64,
+) -> Result<CreateAttachment, McpError> {
+    let path = Path::new(raw_path.trim());
+    let meta = tokio::fs::metadata(path).await.map_err(|e| {
+        McpError::invalid_params(
+            format!("Attachment file '{}' is not accessible: {}", raw_path, e),
+            None,
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(McpError::invalid_params(
+            format!("Attachment path '{}' is not a regular file", raw_path),
+            None,
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(McpError::invalid_params(
+            format!(
+                "Attachment '{}' is {} bytes, exceeding the {} MB limit",
+                raw_path,
+                meta.len(),
+                max_bytes / (1024 * 1024)
+            ),
+            None,
+        ));
+    }
+    CreateAttachment::path(path).await.map_err(|e| {
+        McpError::internal_error(
+            format!("Failed to load attachment '{}': {}", raw_path, e),
+            None,
+        )
+    })
+}
+
+async fn load_attachments_under_20mb(paths: &[String]) -> Result<Vec<CreateAttachment>, McpError> {
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        out.push(load_single_attachment(raw, MAX_DISCORD_ATTACHMENT_BYTES).await?);
+    }
+    Ok(out)
+}
+
+fn parse_reaction_type(raw: &str) -> Result<ReactionType, McpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(McpError::invalid_params("Emoji cannot be empty", None));
+    }
+    ReactionType::try_from(trimmed)
+        .map_err(|e| McpError::invalid_params(format!("Invalid emoji '{}': {}", trimmed, e), None))
 }
 
 #[tool_handler(router = self.tool_router)]

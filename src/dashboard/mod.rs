@@ -1,5 +1,6 @@
 pub mod api;
 pub mod assets;
+pub mod preview;
 pub mod ws;
 
 use crate::agent::{AgentEvent, MagpieClient};
@@ -10,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::{header::AUTHORIZATION, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -182,6 +183,11 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             post(api::sync_github_to_discord),
         )
         .route("/dashboard/ws", get(ws::ws_handler))
+        .route("/preview/{port}", any(preview::preview_root_handler))
+        .route(
+            "/preview/{port}/{*subpath}",
+            any(preview::preview_path_handler),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_dashboard_auth,
@@ -371,5 +377,51 @@ mod tests {
         let event_text = String::from_utf8_lossy(&event_bytes);
         assert!(event_text.contains("github_synced"));
         assert!(event_text.contains("suwupnil/zeron-dc-bot"));
+    }
+
+    #[tokio::test]
+    async fn test_preview_localhost_proxy_and_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Start a mock localhost web app
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        assert!(port >= 1024);
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.contains("GET /hello"));
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Frame-Options: DENY\r\nContent-Length: 17\r\n\r\n<h1>Preview!</h1>";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (base_url, dash_state, _bridge) = spawn_test_dashboard().await;
+        let secret = dash_state.dashboard_secret.clone();
+
+        let client = reqwest::Client::new();
+        // Unauthorized request must fail with 401
+        let unauth = client
+            .get(format!("{}/preview/{}/hello", base_url, port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized request must proxy cleanly and strip X-Frame-Options
+        let ok = client
+            .get(format!("{}/preview/{}/hello", base_url, port))
+            .header(AUTHORIZATION, format!("Bearer {}", secret))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(ok.headers().get("x-frame-options").is_none());
+        let body = ok.text().await.unwrap();
+        assert_eq!(body, "<h1>Preview!</h1>");
     }
 }

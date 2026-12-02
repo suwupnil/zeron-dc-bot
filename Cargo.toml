@@ -44,6 +44,7 @@ tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
 octocrab = "0.54.9"
 schemars = "1"
 tokio-util = "0.7"
+tokio-tungstenite = "0.29"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

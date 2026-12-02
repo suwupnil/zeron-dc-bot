@@ -25,6 +25,8 @@ Connect your Discord channels and threads to **Sidnorez** AI workspaces.
 - `/magpie`: Launch the Magpie Web UI Activity (or configure embedded activity link).
 - `/terminal`: Open a VM terminal session in Discord (Activity).
 - `/open`: Open the Sidnorez Control Dashboard in Discord (Activity).
+- `/preview <port>`: Open any localhost web server port on the VM inside Discord (Activity).
+- `/research <query> [depth]`: Perform deep web research and attach a detailed `.md` report.
 - `/status`: Inspect active chat session, origin, model, effort, directory, and monitoring state.
 - `/interrupt`: Stop a running agent turn immediately.
 - `/help`: Show this guide.

@@ -154,6 +154,45 @@ pub async fn try_handle_command(ctx: &Context, msg: &Message, state: &AppState) 
             },
             _ => "No active session in this channel.".to_string(),
         },
+        "research" => {
+            if arg.is_empty() {
+                "Usage: `!test-harness research <query>`".to_string()
+            } else {
+                match crate::discord::commands::research::execute_research(
+                    state,
+                    channel_id,
+                    msg.guild_id.map(|g| g.get()),
+                    &msg.author.name,
+                    arg,
+                    "quick",
+                )
+                .await
+                {
+                    Ok((filename, report)) => {
+                        let preview_snippet: String = report.chars().take(400).collect();
+                        let summary = format!(
+                            "✅ Research complete (`{}`), attached `{}`:\n> {}",
+                            arg,
+                            filename,
+                            preview_snippet.replace('\n', "\n> ")
+                        );
+                        let att =
+                            serenity::all::CreateAttachment::bytes(report.as_bytes(), filename);
+                        let _ = msg
+                            .channel_id
+                            .send_message(
+                                &ctx.http,
+                                serenity::all::CreateMessage::new()
+                                    .content(summary)
+                                    .add_file(att),
+                            )
+                            .await;
+                        return true;
+                    }
+                    Err(e) => format!("Research failed: {}", e),
+                }
+            }
+        }
         "approve" | "deny" => {
             if arg.is_empty() {
                 format!("Usage: `!test-harness {} <approval_id>`", cmd)

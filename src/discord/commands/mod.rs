@@ -6,6 +6,8 @@ pub mod magpie;
 pub mod mcp;
 pub mod model;
 pub mod open;
+pub mod preview;
+pub mod research;
 pub mod resume;
 pub mod skills;
 pub mod spawn;

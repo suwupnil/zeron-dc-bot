@@ -292,7 +292,7 @@ export default {
         });
       }
 
-      const { channel_id, mode, command } = payload || {};
+      const { channel_id, mode, command, port } = payload || {};
 
       // Validate channel_id: Discord snowflake (string of 15-22 digits)
       if (
@@ -308,12 +308,28 @@ export default {
 
       const cleanChannelId = String(channel_id).trim();
 
-      // Validate mode: strictly 'terminal', 'magpie', or 'dashboard'
-      if (!mode || (mode !== "terminal" && mode !== "magpie" && mode !== "dashboard")) {
+      // Validate mode: strictly 'terminal', 'magpie', 'dashboard', or 'preview'
+      if (
+        !mode ||
+        (mode !== "terminal" && mode !== "magpie" && mode !== "dashboard" && mode !== "preview")
+      ) {
         return new Response("Invalid mode", {
           status: 400,
           headers: { "Cache-Control": "no-store" },
         });
+      }
+
+      // Validate port when mode === 'preview'
+      let cleanPort = null;
+      if (mode === "preview") {
+        const parsedPort = Number(port);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+          return new Response("Missing or invalid preview port (1024-65535)", {
+            status: 400,
+            headers: { "Cache-Control": "no-store" },
+          });
+        }
+        cleanPort = String(parsedPort);
       }
 
       // Validate optional initial terminal command
@@ -347,9 +363,14 @@ export default {
       }
 
       const cmdKey = `channel_command:${cleanChannelId}`;
+      const portKey = `channel_preview_port:${cleanChannelId}`;
 
       try {
         const ops = [kv.put(`channel_mode:${cleanChannelId}`, mode, { expirationTtl: 3600 })];
+
+        if (mode === "preview" && cleanPort) {
+          ops.push(kv.put(portKey, cleanPort, { expirationTtl: 3600 }));
+        }
 
         if (mode === "terminal" && cleanCommand) {
           ops.push(kv.put(cmdKey, cleanCommand, { expirationTtl: 120 }));
@@ -383,6 +404,9 @@ export default {
       };
       if (mode === "terminal" && cleanCommand) {
         respPayload.command = cleanCommand;
+      }
+      if (mode === "preview" && cleanPort) {
+        respPayload.port = Number(cleanPort);
       }
 
       return Response.json(respPayload, {
@@ -444,35 +468,55 @@ export default {
     const isWebSocket = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 
     const isExplicitDashboardPath = pathname.startsWith("/dashboard");
+    const isExplicitPreviewPath = pathname.startsWith("/preview/");
     const isExplicitTerminalPath =
       pathname.startsWith("/terminal") || pathname === "/ws" || pathname === "/ws/";
 
     const modeKv = env.TERMINAL_KV || env.MAGPIE_KV || env.DASHBOARD_KV;
+    const cleanChannelId = extractChannelId(request, url);
     let channelMode = null;
+    let channelPreviewPort = url.searchParams.get("port")?.trim() || null;
     if (
       !isExplicitDashboardPath &&
+      !isExplicitPreviewPath &&
       !isExplicitTerminalPath &&
-      (pathname === "/" || pathname === "" || isWebSocket) &&
       queryMode !== "dashboard" &&
       queryMode !== "terminal" &&
       queryMode !== "magpie"
     ) {
-      const cleanChannelId = extractChannelId(request, url);
       if (cleanChannelId && modeKv) {
         try {
           channelMode = await modeKv.get(`channel_mode:${cleanChannelId}`);
+          if (channelMode === "preview" && !channelPreviewPort) {
+            channelPreviewPort = await modeKv.get(`channel_preview_port:${cleanChannelId}`);
+          }
         } catch (_) {
           channelMode = null;
         }
       }
     }
 
+    let isPreview = false;
+    if (isExplicitPreviewPath || (queryMode === "preview" && channelPreviewPort)) {
+      isPreview = true;
+    } else if (
+      !isExplicitDashboardPath &&
+      !isExplicitTerminalPath &&
+      queryMode !== "dashboard" &&
+      queryMode !== "terminal" &&
+      queryMode !== "magpie" &&
+      channelMode === "preview" &&
+      channelPreviewPort
+    ) {
+      isPreview = true;
+    }
+
     // Dashboard routing MUST be evaluated before Terminal so /dashboard/ws and dashboard-mode
     // WebSockets are not hijacked by Terminal's `|| isWebSocket` fallback.
     let isDashboard = false;
-    if (isExplicitDashboardPath) {
+    if (!isPreview && isExplicitDashboardPath) {
       isDashboard = true;
-    } else if (!isExplicitTerminalPath) {
+    } else if (!isPreview && !isExplicitTerminalPath) {
       if (queryMode === "dashboard") {
         isDashboard = true;
       } else if (
@@ -485,13 +529,9 @@ export default {
       }
     }
 
-    // Terminal routing conditions (|| isWebSocket fallback applies ONLY when isDashboard is false):
-    // - Path starts with /terminal (e.g. /terminal, /terminal/ws, /terminal/xterm.js)
-    // - Path is /ws or /ws/ (Discord stripped prefix /terminal from URL mapping)
-    // - Non-dashboard WebSocket upgrade request
-    // - Root entrypoint with ?mode=terminal or channel_mode:<id> === "terminal"
+    // Terminal routing conditions (|| isWebSocket fallback applies ONLY when isDashboard/isPreview are false):
     let isTerminal = false;
-    if (!isDashboard) {
+    if (!isDashboard && !isPreview) {
       isTerminal = isExplicitTerminalPath || isWebSocket;
 
       if (!isTerminal && (pathname === "/" || pathname === "")) {
@@ -505,10 +545,10 @@ export default {
       }
     }
 
-    if (isDashboard) {
+    if (isPreview || isDashboard) {
       const dashboardOrigin = await resolveDashboardOrigin(env);
       if (!dashboardOrigin) {
-        return new Response("Dashboard backend origin is not configured yet.", {
+        return new Response("Dashboard/Preview backend origin is not configured yet.", {
           status: 503,
           headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
         });
@@ -541,10 +581,14 @@ export default {
       ? ((await env.MAGPIE_KV?.get("active_cookie")) || env.MAGPIE_COOKIE)
       : null;
 
-    // 6. WebSocket proxying (streaming / terminal / dashboard sessions)
+    // 6. WebSocket proxying (streaming / terminal / dashboard / preview sessions)
     if (isWebSocket) {
       let wsPath = pathname;
-      if (isDashboard) {
+      if (isPreview) {
+        if (!isExplicitPreviewPath && channelPreviewPort) {
+          wsPath = `/preview/${channelPreviewPort}${wsPath === "" ? "/" : wsPath}`;
+        }
+      } else if (isDashboard) {
         if (wsPath === "/" || wsPath === "") {
           wsPath = "/dashboard/ws";
         }
@@ -667,7 +711,11 @@ export default {
 
     // 7. Forward HTTP request with injected authentication
     let forwardPath = pathname;
-    if (isDashboard && (forwardPath === "/" || forwardPath === "")) {
+    if (isPreview) {
+      if (!isExplicitPreviewPath && channelPreviewPort) {
+        forwardPath = `/preview/${channelPreviewPort}${forwardPath === "" ? "/" : forwardPath}`;
+      }
+    } else if (isDashboard && (forwardPath === "/" || forwardPath === "")) {
       forwardPath = "/dashboard";
     } else if (isTerminal && (forwardPath === "/" || forwardPath === "")) {
       forwardPath = "/terminal/";

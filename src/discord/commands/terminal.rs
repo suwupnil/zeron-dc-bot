@@ -61,6 +61,62 @@ pub async fn notify_worker_launch_mode(
     notify_worker_launch_mode_with_command(state, channel_id, mode, None).await
 }
 
+pub async fn notify_worker_preview_mode(
+    state: &AppState,
+    channel_id: u64,
+    port: u16,
+) -> Result<(), LaunchModeError> {
+    notify_worker_preview_mode_client(
+        &state.http_client,
+        state.config.magpie_url.as_deref(),
+        state.config.update_secret.as_deref(),
+        channel_id,
+        port,
+    )
+    .await
+}
+
+pub async fn notify_worker_preview_mode_client(
+    client: &reqwest::Client,
+    worker_url: Option<&str>,
+    update_secret: Option<&str>,
+    channel_id: u64,
+    port: u16,
+) -> Result<(), LaunchModeError> {
+    let worker_url = match worker_url {
+        Some(u) if !u.trim().is_empty() => u.trim(),
+        _ => return Err(LaunchModeError::MissingMagpieUrl),
+    };
+    let secret = match update_secret {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => return Err(LaunchModeError::MissingUpdateSecret),
+    };
+
+    let endpoint = format!("{}/__set_launch_mode", worker_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "channel_id": channel_id.to_string(),
+        "mode": "preview",
+        "port": port,
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {}", secret))
+        .json(&body)
+        .timeout(std::time::Duration::from_millis(1600))
+        .send()
+        .await
+        .map_err(|source| LaunchModeError::Network { endpoint, source })?;
+
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(LaunchModeError::Rejected { status, body })
+    }
+}
+
 async fn push_pending_command_local(
     client: &reqwest::Client,
     bridge_url: &str,

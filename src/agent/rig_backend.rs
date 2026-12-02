@@ -22,7 +22,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agent::tools::fs::{
-    EditFileTool, GrepTool, ListDirTool, ReadFileTool, WorkspaceOrganiseTool, WriteFileTool,
+    CopyFileTool, DeleteFileTool, EditFileTool, GrepTool, ListDirTool, ReadFileTool,
+    WorkspaceOrganiseTool, WriteFileTool,
 };
 use crate::agent::tools::shell::ShellExecTool;
 use crate::agent::tools::skill_tools::SkillReadTool;
@@ -307,7 +308,7 @@ impl RigNativeBackend {
             }
         }
 
-        if records.is_empty() {
+        if records.is_empty() && session.origin == SessionOrigin::Tag {
             records = self
                 .db
                 .get_channel_history(session.channel_id, MAX_HISTORY_TURNS, 0)
@@ -357,10 +358,11 @@ impl RigNativeBackend {
                  {}\n\
                  Guidelines:\n\
                  - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
-                 - write_file, edit_file, workspace_organise, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
+                 - write_file, edit_file, copy_file, delete_file, workspace_organise, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
+                 - NEVER simulate, fabricate, or pretend to execute file edits or shell commands in plain text. Always invoke the actual tools.\n\
                  - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) to recall or store cross-agent persistent memory.\n\
                  - Use skill_read when you need the full SKILL.md instructions for an available skill.\n\
-                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables or code-block tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value).",
+                 - Behave naturally like a helpful human teammate on Discord: match the casual tone of chat, use Discord tools when asked to interact with channels/DMs/files/previews, and format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value).",
                 workspace_root.display(),
                 session.chat_id,
                 discord_context
@@ -460,6 +462,8 @@ impl RigNativeBackend {
             "grep",
             "write_file",
             "edit_file",
+            "copy_file",
+            "delete_file",
             "workspace_organise",
             "shell_exec",
             "skill_read",
@@ -659,6 +663,8 @@ impl AgentBackend for RigNativeBackend {
                 .tool(GrepTool::new(tool_ctx.clone()))
                 .tool(WriteFileTool::new(tool_ctx.clone()))
                 .tool(EditFileTool::new(tool_ctx.clone()))
+                .tool(CopyFileTool::new(tool_ctx.clone()))
+                .tool(DeleteFileTool::new(tool_ctx.clone()))
                 .tool(WorkspaceOrganiseTool::new(tool_ctx.clone()))
                 .tool(ShellExecTool::new(tool_ctx.clone()));
         }
