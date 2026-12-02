@@ -3,6 +3,9 @@ use tracing::{debug, info, warn};
 
 const DECISION_INSTRUCTIONS: &str = "You are deciding whether an AI bot in this Discord channel should respond to the latest message. The bot participates in conversations naturally and helpfully, in normal everyday chats, discussions, casual talk, or when someone asks a question or brings up a topic suitable for the bot to chime in. Answer YES if the message is directed to the bot, asks a question, seeks thoughts/opinions, continues an active conversation with the bot, or invites helpful/friendly AI participation. Answer NO only if people are clearly having an exclusive private/personal conversation with each other where an AI response would be intrusive or unwanted.";
 
+/// Generic aliases matched against message text (exact word) and author names (substring).
+const GENERIC_BOT_NAMES: [&str; 4] = ["sidnorez", "jaadu", "bot", "assistant"];
+
 #[derive(Clone)]
 pub struct DecisionClient {
     http: Client,
@@ -370,9 +373,8 @@ impl DecisionClient {
         let dynamic_bot_name = bot_name.map(|n| n.to_lowercase());
 
         // 1. Direct address to the bot by name or alias (as words)
-        let generic_bot_names = ["sidnorez", "jaadu", "bot", "assistant"];
         for word in lower.split(|c: char| !c.is_alphanumeric() && c != '@') {
-            if generic_bot_names.contains(&word) {
+            if GENERIC_BOT_NAMES.contains(&word) {
                 return true;
             }
             if let Some(ref name) = dynamic_bot_name {
@@ -410,9 +412,9 @@ impl DecisionClient {
         // an interrogative follow-up or clarifying request is intended for the bot.
         if let Some((prev_author, _)) = messages_context.last() {
             let prev_author_lower = prev_author.to_lowercase();
-            let is_prev_bot = prev_author_lower.contains("sidnorez")
-                || prev_author_lower.contains("jaadu")
-                || prev_author_lower.contains("bot")
+            let is_prev_bot = GENERIC_BOT_NAMES
+                .iter()
+                .any(|name| prev_author_lower.contains(name))
                 || dynamic_bot_name
                     .as_deref()
                     .is_some_and(|name| !name.is_empty() && prev_author_lower.contains(name));
