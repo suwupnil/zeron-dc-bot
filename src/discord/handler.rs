@@ -279,9 +279,24 @@ async fn sync_discord_identity(
                 None
             };
 
-        // Ensure server owner user record is populated even if owner wasn't in cache
+        // Ensure server owner user & guild member record is populated even if owner wasn't in cache
         if let Some(oid) = owner_id {
-            if let Ok(owner_user) = serenity::all::UserId::new(oid).to_user(&ctx.http).await {
+            if let Ok(owner_member) = gid.member(&ctx.http, oid).await {
+                let _ = state
+                    .db
+                    .upsert_discord_user(
+                        oid,
+                        &owner_member.user.name,
+                        owner_member.user.global_name.as_deref(),
+                        owner_member.user.bot,
+                    )
+                    .await;
+                let _ = state
+                    .db
+                    .upsert_guild_member(gid_u64, oid, owner_member.nick.as_deref(), "Owner", true)
+                    .await;
+            } else if let Ok(owner_user) = serenity::all::UserId::new(oid).to_user(&ctx.http).await
+            {
                 let _ = state
                     .db
                     .upsert_discord_user(
@@ -290,6 +305,10 @@ async fn sync_discord_identity(
                         owner_user.global_name.as_deref(),
                         owner_user.bot,
                     )
+                    .await;
+                let _ = state
+                    .db
+                    .upsert_guild_member(gid_u64, oid, None, "Owner", true)
                     .await;
             }
         }

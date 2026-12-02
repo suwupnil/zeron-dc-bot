@@ -360,7 +360,7 @@ impl RigNativeBackend {
                  - write_file, edit_file, workspace_organise, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
                  - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) to recall or store cross-agent persistent memory.\n\
                  - Use skill_read when you need the full SKILL.md instructions for an available skill.\n\
-                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value) or monospace code blocks.",
+                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables or code-block tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value).",
                 workspace_root.display(),
                 session.chat_id,
                 discord_context
@@ -374,7 +374,7 @@ impl RigNativeBackend {
                  - Respond naturally and concisely.\n\
                  - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) when asked to recall or store persistent memory.\n\
                  - Use skill_read when you need instructions for an available skill.\n\
-                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value) or monospace code blocks.",
+                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables or code-block tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value).",
                 session.chat_id, discord_context
             )
         };
@@ -469,14 +469,31 @@ impl RigNativeBackend {
             match connect_streamable_http_mcp(endpoint).await {
                 Ok(conn) => match conn.tools().await {
                     Ok(mcp_tools) => {
+                        let mut registered_names = Vec::new();
                         for t in mcp_tools {
-                            if NATIVE_TOOL_NAMES.contains(&t.name()) {
+                            let tname = t.name().to_string();
+                            if NATIVE_TOOL_NAMES.contains(&tname.as_str()) {
                                 continue;
                             }
-                            if let Ok(dt) = rig_core::tool::DynamicTool::try_from(t) {
-                                dynamic_tools.push(dt);
+                            match rig_core::tool::DynamicTool::try_from(t) {
+                                Ok(dt) => {
+                                    registered_names.push(tname);
+                                    dynamic_tools.push(dt);
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "Failed to convert MCP tool '{}' from '{}': {}",
+                                        tname, endpoint.url, e
+                                    );
+                                }
                             }
                         }
+                        tracing::info!(
+                            "Loaded {} MCP tool(s) from '{}': {:?}",
+                            registered_names.len(),
+                            endpoint.url,
+                            registered_names
+                        );
                     }
                     Err(e) => {
                         warn!(
