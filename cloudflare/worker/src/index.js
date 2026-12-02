@@ -1,11 +1,13 @@
 /**
- * Cloudflare Worker: Discord Embedded Activity Reverse Proxy (Magpie Web UI & VM Terminal)
+ * Cloudflare Worker: Discord Embedded Activity Reverse Proxy (Magpie Web UI, VM Terminal & Dashboard)
  *
  * Provides a permanent HTTPS entrypoint (*.workers.dev) for Discord Activities.
  *
  * Security:
  * - Direct internet access is unconditionally blocked (HTTP 403).
  * - Master session cookie (MAGPIE_COOKIE) is only injected into Discord proxy traffic for Magpie.
+ * - Dashboard requests (/dashboard/*, ?mode=dashboard, or channel_mode=dashboard) route to
+ *   DASHBOARD_ORIGIN with Authorization: Bearer <DASHBOARD_SECRET> (no Magpie cookie).
  * - Terminal requests (/terminal/*, /ws) route to the terminal bridge with Authorization: Bearer <TERMINAL_SECRET>.
  * - Optional cryptographic Ed25519 verification when DISCORD_PUBLIC_KEY is configured.
  * - Strips iframe-blocking headers (X-Frame-Options, Content-Security-Policy).
@@ -133,12 +135,54 @@ function extractChannelId(request, url) {
   return null;
 }
 
+async function resolveTerminalOrigin(env) {
+  return (
+    (await env.TERMINAL_KV?.get("origin_url")) ||
+    (await env.MAGPIE_KV?.get("terminal_origin_url")) ||
+    env.TERMINAL_ORIGIN
+  );
+}
+
+async function resolveDashboardOrigin(env) {
+  return (
+    (await env.DASHBOARD_KV?.get("origin_url")) ||
+    (await env.MAGPIE_KV?.get("dashboard_origin_url")) ||
+    env.DASHBOARD_ORIGIN
+  );
+}
+
+async function handleBackendOriginUpdate(request, env, primaryKv, magpieFallbackKey) {
+  if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+
+  const auth = request.headers.get("Authorization");
+  if (!env.UPDATE_SECRET || auth !== `Bearer ${env.UPDATE_SECRET}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  try {
+    const { origin } = await request.json();
+    if (!origin || typeof origin !== "string" || !origin.startsWith("http")) {
+      return new Response("Invalid origin", { status: 400 });
+    }
+
+    if (primaryKv) {
+      await primaryKv.put("origin_url", origin);
+    } else if (env.MAGPIE_KV) {
+      await env.MAGPIE_KV.put(magpieFallbackKey, origin);
+    }
+    return Response.json({
+      success: true,
+      updated_origin: origin,
+    });
+  } catch (err) {
+    return new Response(`Bad request: ${err.message}`, { status: 400 });
+  }
+}
+
 // Forward pending command directly to terminal bridge so it avoids KV edge-cache delays
 async function pushPendingCommandToBridge(env, channelId, command) {
   if (!env.TERMINAL_SECRET) return;
-  const terminalOrigin = (await env.TERMINAL_KV?.get("origin_url"))
-    || (await env.MAGPIE_KV?.get("terminal_origin_url"))
-    || env.TERMINAL_ORIGIN;
+  const terminalOrigin = await resolveTerminalOrigin(env);
   if (!terminalOrigin) return;
 
   try {
@@ -166,9 +210,8 @@ export default {
     if (url.pathname === "/__status") {
       const activeOrigin = (await env.MAGPIE_KV?.get("origin_url")) || env.TARGET_ORIGIN;
       const hasActiveCookie = Boolean((await env.MAGPIE_KV?.get("active_cookie")) || env.MAGPIE_COOKIE);
-      const terminalOrigin = (await env.TERMINAL_KV?.get("origin_url"))
-        || (await env.MAGPIE_KV?.get("terminal_origin_url"))
-        || env.TERMINAL_ORIGIN;
+      const terminalOrigin = await resolveTerminalOrigin(env);
+      const dashboardOrigin = await resolveDashboardOrigin(env);
       return Response.json({
         status: "healthy",
         worker: "magpie-activity",
@@ -176,6 +219,8 @@ export default {
         active_cookie_synced: hasActiveCookie,
         terminal_backend_origin: terminalOrigin || null,
         terminal_backend_configured: Boolean(terminalOrigin),
+        dashboard_backend_origin: dashboardOrigin || null,
+        dashboard_backend_configured: Boolean(dashboardOrigin),
         ed25519_verification_enforced: Boolean(env.DISCORD_PUBLIC_KEY),
         timestamp: new Date().toISOString(),
       });
@@ -212,29 +257,12 @@ export default {
 
     // 2b. Self-healing origin update from VM daemon for Terminal Bridge (POST /__update_terminal_origin)
     if (url.pathname === "/__update_terminal_origin") {
-      if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+      return await handleBackendOriginUpdate(request, env, env.TERMINAL_KV, "terminal_origin_url");
+    }
 
-      const auth = request.headers.get("Authorization");
-      if (!env.UPDATE_SECRET || auth !== `Bearer ${env.UPDATE_SECRET}`) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-
-      try {
-        const { origin } = await request.json();
-        if (!origin || !origin.startsWith("http")) return new Response("Invalid origin", { status: 400 });
-
-        if (env.TERMINAL_KV) {
-          await env.TERMINAL_KV.put("origin_url", origin);
-        } else if (env.MAGPIE_KV) {
-          await env.MAGPIE_KV.put("terminal_origin_url", origin);
-        }
-        return Response.json({
-          success: true,
-          updated_origin: origin,
-        });
-      } catch (err) {
-        return new Response(`Bad request: ${err.message}`, { status: 400 });
-      }
+    // 2b-2. Self-healing origin update from bot/VM daemon for Dashboard (POST /__update_dashboard_origin)
+    if (url.pathname === "/__update_dashboard_origin") {
+      return await handleBackendOriginUpdate(request, env, env.DASHBOARD_KV, "dashboard_origin_url");
     }
 
     // 2c. Update active activity mode for channel (POST /__set_launch_mode)
@@ -264,7 +292,7 @@ export default {
         });
       }
 
-      const { channel_id, mode, command } = payload || {};
+      const { channel_id, mode, command, port } = payload || {};
 
       // Validate channel_id: Discord snowflake (string of 15-22 digits)
       if (
@@ -280,12 +308,28 @@ export default {
 
       const cleanChannelId = String(channel_id).trim();
 
-      // Validate mode: strictly 'terminal' or 'magpie'
-      if (!mode || (mode !== "terminal" && mode !== "magpie")) {
+      // Validate mode: strictly 'terminal', 'magpie', 'dashboard', or 'preview'
+      if (
+        !mode ||
+        (mode !== "terminal" && mode !== "magpie" && mode !== "dashboard" && mode !== "preview")
+      ) {
         return new Response("Invalid mode", {
           status: 400,
           headers: { "Cache-Control": "no-store" },
         });
+      }
+
+      // Validate port when mode === 'preview'
+      let cleanPort = null;
+      if (mode === "preview") {
+        const parsedPort = Number(port);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+          return new Response("Missing or invalid preview port (1024-65535)", {
+            status: 400,
+            headers: { "Cache-Control": "no-store" },
+          });
+        }
+        cleanPort = String(parsedPort);
       }
 
       // Validate optional initial terminal command
@@ -310,7 +354,7 @@ export default {
       }
 
       // Check mode store availability
-      const kv = env.TERMINAL_KV || env.MAGPIE_KV;
+      const kv = env.TERMINAL_KV || env.MAGPIE_KV || env.DASHBOARD_KV;
       if (!kv) {
         return new Response("Mode store unavailable", {
           status: 503,
@@ -319,9 +363,14 @@ export default {
       }
 
       const cmdKey = `channel_command:${cleanChannelId}`;
+      const portKey = `channel_preview_port:${cleanChannelId}`;
 
       try {
         const ops = [kv.put(`channel_mode:${cleanChannelId}`, mode, { expirationTtl: 3600 })];
+
+        if (mode === "preview" && cleanPort) {
+          ops.push(kv.put(portKey, cleanPort, { expirationTtl: 3600 }));
+        }
 
         if (mode === "terminal" && cleanCommand) {
           ops.push(kv.put(cmdKey, cleanCommand, { expirationTtl: 120 }));
@@ -356,6 +405,9 @@ export default {
       if (mode === "terminal" && cleanCommand) {
         respPayload.command = cleanCommand;
       }
+      if (mode === "preview" && cleanPort) {
+        respPayload.port = Number(cleanPort);
+      }
 
       return Response.json(respPayload, {
         status: 200,
@@ -369,7 +421,7 @@ export default {
     // 3. Security gate: Block all direct public internet access
     if (!isDiscordRequest(request)) {
       return new Response(
-        "Access Denied: Direct internet access is blocked. Launch this activity directly from Discord (/magpie or /terminal).",
+        "Access Denied: Direct internet access is blocked. Launch this activity directly from Discord (/magpie, /terminal, or /open).",
         {
           status: 403,
           headers: {
@@ -400,9 +452,10 @@ export default {
       }
     }
 
-    // 5. Resolve active backend origin (path-based & launch-mode routing between Terminal and Magpie)
+    // 5. Resolve active backend origin (Dashboard first, then Terminal, then Magpie)
     let backendOrigin;
     let injectTerminalAuth = false;
+    let injectDashboardAuth = false;
 
     let pathname = url.pathname;
     if (pathname.startsWith("/.proxy/")) {
@@ -411,42 +464,99 @@ export default {
       pathname = "/";
     }
 
-    const channelId = url.searchParams.get("channel_id");
     const queryMode = url.searchParams.get("mode");
     const isWebSocket = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 
-    // Terminal routing conditions:
-    // - Path starts with /terminal (e.g. /terminal, /terminal/ws, /terminal/xterm.js)
-    // - Path is /ws or /ws/ (Discord stripped prefix /terminal from URL mapping)
-    // - Any WebSocket upgrade request (only the terminal bridge speaks WebSockets)
-    let isTerminal = pathname.startsWith("/terminal") || pathname === "/ws" || pathname === "/ws/" || isWebSocket;
+    const isExplicitDashboardPath = pathname.startsWith("/dashboard");
+    const isExplicitPreviewPath = pathname.startsWith("/preview/");
+    const isExplicitTerminalPath =
+      pathname.startsWith("/terminal") || pathname === "/ws" || pathname === "/ws/";
 
-    if (!isTerminal && (pathname === "/" || pathname === "")) {
-      if (queryMode === "terminal") {
-        isTerminal = true;
-      } else if (queryMode === "magpie") {
-        isTerminal = false;
-      } else {
-        const kv = env.TERMINAL_KV || env.MAGPIE_KV;
-        let mode = null;
-        const cleanChannelId = channelId ? String(channelId).trim() : null;
-        if (cleanChannelId && kv) {
-          try {
-            mode = await kv.get(`channel_mode:${cleanChannelId}`);
-          } catch (_) {
-            mode = null;
+    const modeKv = env.TERMINAL_KV || env.MAGPIE_KV || env.DASHBOARD_KV;
+    const cleanChannelId = extractChannelId(request, url);
+    let channelMode = null;
+    let channelPreviewPort = url.searchParams.get("port")?.trim() || null;
+    if (
+      !isExplicitDashboardPath &&
+      !isExplicitPreviewPath &&
+      !isExplicitTerminalPath &&
+      queryMode !== "dashboard" &&
+      queryMode !== "terminal" &&
+      queryMode !== "magpie"
+    ) {
+      if (cleanChannelId && modeKv) {
+        try {
+          channelMode = await modeKv.get(`channel_mode:${cleanChannelId}`);
+          if (channelMode === "preview" && !channelPreviewPort) {
+            channelPreviewPort = await modeKv.get(`channel_preview_port:${cleanChannelId}`);
           }
+        } catch (_) {
+          channelMode = null;
         }
-        if (mode === "terminal") {
+      }
+    }
+
+    let isPreview = false;
+    if (isExplicitPreviewPath || (queryMode === "preview" && channelPreviewPort)) {
+      isPreview = true;
+    } else if (
+      !isExplicitDashboardPath &&
+      !isExplicitTerminalPath &&
+      queryMode !== "dashboard" &&
+      queryMode !== "terminal" &&
+      queryMode !== "magpie" &&
+      channelMode === "preview" &&
+      channelPreviewPort
+    ) {
+      isPreview = true;
+    }
+
+    // Dashboard routing MUST be evaluated before Terminal so /dashboard/ws and dashboard-mode
+    // WebSockets are not hijacked by Terminal's `|| isWebSocket` fallback.
+    let isDashboard = false;
+    if (!isPreview && isExplicitDashboardPath) {
+      isDashboard = true;
+    } else if (!isPreview && !isExplicitTerminalPath) {
+      if (queryMode === "dashboard") {
+        isDashboard = true;
+      } else if (
+        (pathname === "/" || pathname === "" || isWebSocket) &&
+        queryMode !== "terminal" &&
+        queryMode !== "magpie" &&
+        channelMode === "dashboard"
+      ) {
+        isDashboard = true;
+      }
+    }
+
+    // Terminal routing conditions (|| isWebSocket fallback applies ONLY when isDashboard/isPreview are false):
+    let isTerminal = false;
+    if (!isDashboard && !isPreview) {
+      isTerminal = isExplicitTerminalPath || isWebSocket;
+
+      if (!isTerminal && (pathname === "/" || pathname === "")) {
+        if (queryMode === "terminal") {
+          isTerminal = true;
+        } else if (queryMode === "magpie") {
+          isTerminal = false;
+        } else if (channelMode === "terminal") {
           isTerminal = true;
         }
       }
     }
 
-    if (isTerminal) {
-      const terminalOrigin = (await env.TERMINAL_KV?.get("origin_url"))
-        || (await env.MAGPIE_KV?.get("terminal_origin_url"))
-        || env.TERMINAL_ORIGIN;
+    if (isPreview || isDashboard) {
+      const dashboardOrigin = await resolveDashboardOrigin(env);
+      if (!dashboardOrigin) {
+        return new Response("Dashboard/Preview backend origin is not configured yet.", {
+          status: 503,
+          headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
+        });
+      }
+      backendOrigin = dashboardOrigin;
+      injectDashboardAuth = true;
+    } else if (isTerminal) {
+      const terminalOrigin = await resolveTerminalOrigin(env);
       if (!terminalOrigin) {
         return new Response("Terminal bridge origin is not configured yet.", {
           status: 503,
@@ -467,17 +577,27 @@ export default {
     }
 
     // Resolve active session authentication cookie (only for Magpie backend)
-    const activeCookie = !injectTerminalAuth
+    const activeCookie = !injectTerminalAuth && !injectDashboardAuth
       ? ((await env.MAGPIE_KV?.get("active_cookie")) || env.MAGPIE_COOKIE)
       : null;
 
-    // 6. WebSocket proxying (streaming / terminal sessions)
+    // 6. WebSocket proxying (streaming / terminal / dashboard / preview sessions)
     if (isWebSocket) {
       let wsPath = pathname;
-      if (wsPath === "/ws" || wsPath === "/ws/") {
-        wsPath = "/terminal/ws";
-      } else if (wsPath === "/" || wsPath === "") {
-        wsPath = "/terminal/ws";
+      if (isPreview) {
+        if (!isExplicitPreviewPath && channelPreviewPort) {
+          wsPath = `/preview/${channelPreviewPort}${wsPath === "" ? "/" : wsPath}`;
+        }
+      } else if (isDashboard) {
+        if (wsPath === "/" || wsPath === "") {
+          wsPath = "/dashboard/ws";
+        }
+      } else {
+        if (wsPath === "/ws" || wsPath === "/ws/") {
+          wsPath = "/terminal/ws";
+        } else if (wsPath === "/" || wsPath === "") {
+          wsPath = "/terminal/ws";
+        }
       }
 
       const wsUrl = new URL(wsPath + url.search, backendOrigin);
@@ -492,13 +612,16 @@ export default {
       if (injectTerminalAuth && env.TERMINAL_SECRET) {
         wsHeaders.set("Authorization", `Bearer ${env.TERMINAL_SECRET}`);
       }
+      if (injectDashboardAuth && env.DASHBOARD_SECRET) {
+        wsHeaders.set("Authorization", `Bearer ${env.DASHBOARD_SECRET}`);
+      }
 
       const kv = env.TERMINAL_KV || env.MAGPIE_KV;
       const wsChannelId = extractChannelId(request, url);
       let wsCommandKey = null;
       if (wsChannelId) {
         wsHeaders.set("X-Discord-Channel-Id", wsChannelId);
-        if (kv) {
+        if (isTerminal && kv) {
           wsCommandKey = `channel_command:${wsChannelId}`;
           try {
             const pendingCmd = await kv.get(wsCommandKey);
@@ -588,7 +711,13 @@ export default {
 
     // 7. Forward HTTP request with injected authentication
     let forwardPath = pathname;
-    if (isTerminal && (forwardPath === "/" || forwardPath === "")) {
+    if (isPreview) {
+      if (!isExplicitPreviewPath && channelPreviewPort) {
+        forwardPath = `/preview/${channelPreviewPort}${forwardPath === "" ? "/" : forwardPath}`;
+      }
+    } else if (isDashboard && (forwardPath === "/" || forwardPath === "")) {
+      forwardPath = "/dashboard";
+    } else if (isTerminal && (forwardPath === "/" || forwardPath === "")) {
       forwardPath = "/terminal/";
     }
     const targetUrl = new URL(forwardPath + url.search, backendOrigin);
@@ -598,6 +727,9 @@ export default {
     if (activeCookie) forwardHeaders.set("Cookie", activeCookie);
     if (injectTerminalAuth && env.TERMINAL_SECRET) {
       forwardHeaders.set("Authorization", `Bearer ${env.TERMINAL_SECRET}`);
+    }
+    if (injectDashboardAuth && env.DASHBOARD_SECRET) {
+      forwardHeaders.set("Authorization", `Bearer ${env.DASHBOARD_SECRET}`);
     }
 
     try {
@@ -641,7 +773,9 @@ export default {
         forwardPath === "/" ||
         forwardPath === "" ||
         forwardPath === "/terminal/" ||
-        forwardPath === "/terminal"
+        forwardPath === "/terminal" ||
+        forwardPath === "/dashboard" ||
+        forwardPath === "/dashboard/"
       ) {
         respHeaders.set("Cache-Control", "no-store");
       }

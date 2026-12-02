@@ -12,6 +12,10 @@ ipc-token*
 
 # Persistent bot session state
 sessions.json
+preferences.json
+*.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 
@@ -35,3 +39,5 @@ cloudflare/worker/wrangler.jsonc
 
 .agents/
 .gemini/
+
+media_cache/

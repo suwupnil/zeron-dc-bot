@@ -132,21 +132,41 @@ mod tests {
     #[tokio::test]
     async fn test_magpie_notify_worker_missing_magpie_url() {
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, None, Some("secret"), 98765, "magpie").await;
+        let res =
+            notify_worker_launch_mode_client(&client, None, Some("secret"), 98765, "magpie").await;
         assert!(matches!(res, Err(LaunchModeError::MissingMagpieUrl)));
 
-        let res_empty = notify_worker_launch_mode_client(&client, Some("   "), Some("secret"), 98765, "magpie").await;
+        let res_empty =
+            notify_worker_launch_mode_client(&client, Some("   "), Some("secret"), 98765, "magpie")
+                .await;
         assert!(matches!(res_empty, Err(LaunchModeError::MissingMagpieUrl)));
     }
 
     #[tokio::test]
     async fn test_magpie_notify_worker_missing_update_secret() {
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some("http://127.0.0.1"), None, 98765, "magpie").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some("http://127.0.0.1"),
+            None,
+            98765,
+            "magpie",
+        )
+        .await;
         assert!(matches!(res, Err(LaunchModeError::MissingUpdateSecret)));
 
-        let res_empty = notify_worker_launch_mode_client(&client, Some("http://127.0.0.1"), Some("   "), 98765, "magpie").await;
-        assert!(matches!(res_empty, Err(LaunchModeError::MissingUpdateSecret)));
+        let res_empty = notify_worker_launch_mode_client(
+            &client,
+            Some("http://127.0.0.1"),
+            Some("   "),
+            98765,
+            "magpie",
+        )
+        .await;
+        assert!(matches!(
+            res_empty,
+            Err(LaunchModeError::MissingUpdateSecret)
+        ));
     }
 
     async fn spawn_mock_server(
@@ -176,9 +196,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_magpie_notify_worker_success() {
-        let (base_url, handle) = spawn_mock_server(200, "OK", r#"{"success":true,"channel_id":"98765","mode":"magpie"}"#).await;
+        let (base_url, handle) = spawn_mock_server(
+            200,
+            "OK",
+            r#"{"success":true,"channel_id":"98765","mode":"magpie"}"#,
+        )
+        .await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("secret-token"), 98765, "magpie").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("secret-token"),
+            98765,
+            "magpie",
+        )
+        .await;
         let _ = handle.await;
         assert!(res.is_ok(), "Expected Ok(()), got {:?}", res);
     }
@@ -187,7 +219,14 @@ mod tests {
     async fn test_magpie_notify_worker_rejected_unauthorized() {
         let (base_url, handle) = spawn_mock_server(401, "Unauthorized", "Unauthorized").await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("bad-secret"), 98765, "magpie").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("bad-secret"),
+            98765,
+            "magpie",
+        )
+        .await;
         let _ = handle.await;
         match res {
             Err(LaunchModeError::Rejected { status, body }) => {
@@ -200,9 +239,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_magpie_notify_worker_rejected_service_unavailable() {
-        let (base_url, handle) = spawn_mock_server(503, "Service Unavailable", "Mode store unavailable").await;
+        let (base_url, handle) =
+            spawn_mock_server(503, "Service Unavailable", "Mode store unavailable").await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("secret"), 98765, "magpie").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("secret"),
+            98765,
+            "magpie",
+        )
+        .await;
         let _ = handle.await;
         match res {
             Err(LaunchModeError::Rejected { status, body }) => {

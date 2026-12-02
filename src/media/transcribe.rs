@@ -12,7 +12,10 @@ async fn transcribe_with_groq(
     audio_bytes: &[u8],
     client: &reqwest::Client,
 ) -> Option<String> {
-    debug!("Attempting Groq Whisper transcription with model {}...", model);
+    debug!(
+        "Attempting Groq Whisper transcription with model {}...",
+        model
+    );
     let file_part = reqwest::multipart::Part::bytes(audio_bytes.to_vec())
         .file_name("audio.wav")
         .mime_str("audio/wav")
@@ -176,7 +179,10 @@ pub async fn transcribe_audio(
     let audio_bytes = match tokio::fs::read(audio_path).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            warn!("Failed to read audio file at {:?} for STT: {}", audio_path, e);
+            warn!(
+                "Failed to read audio file at {:?} for STT: {}",
+                audio_path, e
+            );
             return Ok(TRANSCRIPTION_FALLBACK.to_string());
         }
     };
@@ -190,12 +196,14 @@ pub async fn transcribe_audio(
     match provider.as_str() {
         "groq" => {
             if let Some(ref api_key) = config.groq_api_key {
-                let model = if config.stt_model.starts_with("@cf/") || config.stt_model == "whisper-1" {
-                    "whisper-large-v3-turbo"
-                } else {
-                    &config.stt_model
-                };
-                if let Some(text) = transcribe_with_groq(api_key, model, &audio_bytes, client).await {
+                let model =
+                    if config.stt_model.starts_with("@cf/") || config.stt_model == "whisper-1" {
+                        "whisper-large-v3-turbo"
+                    } else {
+                        &config.stt_model
+                    };
+                if let Some(text) = transcribe_with_groq(api_key, model, &audio_bytes, client).await
+                {
                     return Ok(text);
                 }
             } else {
@@ -220,7 +228,9 @@ pub async fn transcribe_audio(
                     return Ok(text);
                 }
             } else {
-                warn!("Cloudflare STT credentials missing while STT_PROVIDER is set to 'cloudflare'");
+                warn!(
+                    "Cloudflare STT credentials missing while STT_PROVIDER is set to 'cloudflare'"
+                );
             }
         }
         "openai" => {
@@ -230,7 +240,9 @@ pub async fn transcribe_audio(
                 } else {
                     &config.stt_model
                 };
-                if let Some(text) = transcribe_with_openai(api_key, model, &audio_bytes, client).await {
+                if let Some(text) =
+                    transcribe_with_openai(api_key, model, &audio_bytes, client).await
+                {
                     return Ok(text);
                 }
             } else {
@@ -238,7 +250,10 @@ pub async fn transcribe_audio(
             }
         }
         unknown => {
-            warn!("Unknown STT_PROVIDER '{}', checking available providers...", unknown);
+            warn!(
+                "Unknown STT_PROVIDER '{}', checking available providers...",
+                unknown
+            );
         }
     }
 
@@ -246,7 +261,9 @@ pub async fn transcribe_audio(
     if provider != "groq" {
         if let Some(ref api_key) = config.groq_api_key {
             debug!("Attempting Groq STT fallback...");
-            if let Some(text) = transcribe_with_groq(api_key, "whisper-large-v3-turbo", &audio_bytes, client).await {
+            if let Some(text) =
+                transcribe_with_groq(api_key, "whisper-large-v3-turbo", &audio_bytes, client).await
+            {
                 return Ok(text);
             }
         }
@@ -281,7 +298,9 @@ pub async fn transcribe_audio(
     if provider != "openai" {
         if let Some(ref api_key) = config.openai_api_key {
             debug!("Attempting OpenAI STT fallback...");
-            if let Some(text) = transcribe_with_openai(api_key, "whisper-1", &audio_bytes, client).await {
+            if let Some(text) =
+                transcribe_with_openai(api_key, "whisper-1", &audio_bytes, client).await
+            {
                 return Ok(text);
             }
         }

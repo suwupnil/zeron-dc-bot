@@ -2,7 +2,7 @@ pub mod ocr;
 pub mod prompt;
 pub mod transcribe;
 
-pub use prompt::build_zeron_prompt;
+pub use prompt::build_sidnorez_prompt;
 
 use crate::config::Config;
 use crate::error::{BotError, BotResult};
@@ -216,7 +216,9 @@ pub async fn extract_attachments(
             Ok(r) => {
                 warn!(
                     "Failed to download attachment '{}' from {}: HTTP {}",
-                    att.filename, att.url, r.status()
+                    att.filename,
+                    att.url,
+                    r.status()
                 );
                 continue;
             }
@@ -330,7 +332,9 @@ pub async fn extract_attachments(
                 Ok(r) => {
                     warn!(
                         "Failed to download sticker '{}' from {}: HTTP {}",
-                        sticker.name, url, r.status()
+                        sticker.name,
+                        url,
+                        r.status()
                     );
                     continue;
                 }
@@ -346,10 +350,7 @@ pub async fn extract_attachments(
             let bytes = match resp.bytes().await {
                 Ok(b) => b,
                 Err(e) => {
-                    warn!(
-                        "Failed reading sticker payload '{}': {}",
-                        sticker.name, e
-                    );
+                    warn!("Failed reading sticker payload '{}': {}", sticker.name, e);
                     continue;
                 }
             };
@@ -408,7 +409,10 @@ mod tests {
         assert!(is_audio_mime_or_ext("sound.wav", None));
         assert!(is_audio_mime_or_ext("song.mp3", None));
         assert!(is_audio_mime_or_ext("recording.m4a", None));
-        assert!(is_audio_mime_or_ext("file.bin", Some("audio/ogg; codecs=opus")));
+        assert!(is_audio_mime_or_ext(
+            "file.bin",
+            Some("audio/ogg; codecs=opus")
+        ));
         assert!(!is_audio_mime_or_ext("photo.png", Some("image/png")));
     }
 
@@ -426,9 +430,15 @@ mod tests {
     #[test]
     fn test_sanitize_filename() {
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_filename("my cool picture (1).png"), "my_cool_picture__1_.png");
+        assert_eq!(
+            sanitize_filename("my cool picture (1).png"),
+            "my_cool_picture__1_.png"
+        );
         assert_eq!(sanitize_filename(".."), "attachment.bin");
         assert_eq!(sanitize_filename(""), "attachment.bin");
-        assert_eq!(sanitize_filename("C:\\Windows\\system32\\cmd.exe"), "cmd.exe");
+        assert_eq!(
+            sanitize_filename("C:\\Windows\\system32\\cmd.exe"),
+            "cmd.exe"
+        );
     }
 }

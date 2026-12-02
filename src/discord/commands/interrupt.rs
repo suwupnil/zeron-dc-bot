@@ -14,7 +14,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     let session = state.get_session(channel_id).await;
 
     let content = match session {
-        Some(s) => match state.zeron.interrupt_chat(&s.chat_id).await {
+        Some(s) => match state.router.interrupt(&s).await {
             Ok(_) => format!("🛑 **Turn Interrupted** for session `{}`.", s.chat_id),
             Err(e) => format!("⚠️ Could not interrupt turn: {}", e),
         },

@@ -23,17 +23,8 @@ pub fn register() -> CreateCommand {
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::String,
-                "harness",
-                "Choose your harness (optional)",
-            )
-            .required(false)
-            .set_autocomplete(true),
-        )
-        .add_option(
-            CreateCommandOption::new(
-                CommandOptionType::String,
                 "model",
-                "Model in the selected harness (optional)",
+                "Model to use (optional)",
             )
             .required(false)
             .set_autocomplete(true),
@@ -63,8 +54,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     let dir_input = match dir_option {
         Some(d) => d.trim(),
         None => {
-            let edit = EditInteractionResponse::new()
-                .content("❌ Missing required argument: `directory`");
+            let edit =
+                EditInteractionResponse::new().content("❌ Missing required argument: `directory`");
             command.edit_response(&ctx.http, edit).await?;
             return Ok(());
         }
@@ -106,13 +97,6 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
 
     let guild_id = command.guild_id.map(|g| g.get());
 
-    let harness_option = command
-        .data
-        .options
-        .iter()
-        .find(|opt| opt.name == "harness")
-        .and_then(|opt| opt.value.as_str());
-
     let model_option = command
         .data
         .options
@@ -133,26 +117,24 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
             &channel_name,
             guild_id,
             &canonical_path,
-            harness_option,
+            None,
             model_option,
             effort_option,
         )
         .await?;
 
-    // Update channel topic to reflect newly selected <harness>/<model>.<effort>
+    // Update channel topic to reflect newly selected <model>.<effort>
     let _ = topic::update_channel_topic(ctx, channel_id, state).await;
 
     let resp_text = format!(
-        "🚀 **Zeron Session Spawned**\n\
+        "🚀 **Sidnorez Session Spawned**\n\
          - **Session ID:** `{}`\n\
          - **Directory:** `{}`\n\
-         - **Harness:** `{}`\n\
          - **Active Model:** `{}`\n\
          - **Effort:** `{}`",
         session.chat_id,
         session.project_dir,
-        session.harness,
-        session.model.as_deref().unwrap_or("harness default"),
+        session.model.as_deref().unwrap_or("default"),
         session.effort.as_deref().unwrap_or("default")
     );
 
@@ -168,26 +150,24 @@ pub async fn autocomplete(
     state: &AppState,
 ) -> BotResult<()> {
     // Determine which field is focused
-    let focused_option = autocomplete
-        .data
-        .options
-        .iter()
-        .find(|opt| matches!(&opt.value, CommandDataOptionValue::Autocomplete { .. }))
-        .or_else(|| {
-            autocomplete.data.options.iter().find(|opt| {
-                opt.name == "directory"
-                    || opt.name == "harness"
-                    || opt.name == "model"
-                    || opt.name == "effort"
-            })
-        });
+    let focused_option =
+        autocomplete
+            .data
+            .options
+            .iter()
+            .find(|opt| matches!(&opt.value, CommandDataOptionValue::Autocomplete { .. }))
+            .or_else(|| {
+                autocomplete.data.options.iter().find(|opt| {
+                    opt.name == "directory" || opt.name == "model" || opt.name == "effort"
+                })
+            });
 
     let focused_name = focused_option
         .map(|opt| opt.name.as_str())
         .unwrap_or("directory");
 
-    // If harness, model, or effort is focused, delegate to model::autocomplete
-    if focused_name == "harness" || focused_name == "model" || focused_name == "effort" {
+    // If model or effort is focused, delegate to model::autocomplete
+    if focused_name == "model" || focused_name == "effort" {
         return crate::discord::commands::model::autocomplete(ctx, autocomplete, state).await;
     }
 
@@ -244,4 +224,21 @@ pub async fn autocomplete(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spawn_command_has_no_harness_option() {
+        let cmd = register();
+        let json = serde_json::to_value(&cmd).unwrap();
+        let options = json.get("options").and_then(|o| o.as_array()).unwrap();
+        let names: Vec<&str> = options
+            .iter()
+            .filter_map(|o| o.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(names, vec!["directory", "model", "effort"]);
+    }
 }

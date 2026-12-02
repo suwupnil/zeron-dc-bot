@@ -61,6 +61,62 @@ pub async fn notify_worker_launch_mode(
     notify_worker_launch_mode_with_command(state, channel_id, mode, None).await
 }
 
+pub async fn notify_worker_preview_mode(
+    state: &AppState,
+    channel_id: u64,
+    port: u16,
+) -> Result<(), LaunchModeError> {
+    notify_worker_preview_mode_client(
+        &state.http_client,
+        state.config.magpie_url.as_deref(),
+        state.config.update_secret.as_deref(),
+        channel_id,
+        port,
+    )
+    .await
+}
+
+pub async fn notify_worker_preview_mode_client(
+    client: &reqwest::Client,
+    worker_url: Option<&str>,
+    update_secret: Option<&str>,
+    channel_id: u64,
+    port: u16,
+) -> Result<(), LaunchModeError> {
+    let worker_url = match worker_url {
+        Some(u) if !u.trim().is_empty() => u.trim(),
+        _ => return Err(LaunchModeError::MissingMagpieUrl),
+    };
+    let secret = match update_secret {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => return Err(LaunchModeError::MissingUpdateSecret),
+    };
+
+    let endpoint = format!("{}/__set_launch_mode", worker_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "channel_id": channel_id.to_string(),
+        "mode": "preview",
+        "port": port,
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {}", secret))
+        .json(&body)
+        .timeout(std::time::Duration::from_millis(1600))
+        .send()
+        .await
+        .map_err(|source| LaunchModeError::Network { endpoint, source })?;
+
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(LaunchModeError::Rejected { status, body })
+    }
+}
+
 async fn push_pending_command_local(
     client: &reqwest::Client,
     bridge_url: &str,
@@ -239,10 +295,7 @@ pub async fn notify_worker_launch_mode_client_with_command(
                         "Worker rejected launch mode request: status={} channel_id={} mode={} body={}",
                         status, channel_id, mode, body
                     );
-                    return Err(LaunchModeError::Rejected {
-                        status,
-                        body,
-                    });
+                    return Err(LaunchModeError::Rejected { status, body });
                 }
             }
             Err(e) => {
@@ -521,7 +574,9 @@ mod tests {
         let val = serde_json::to_value(&cmd).unwrap();
         assert_eq!(val["name"], "terminal");
         assert_eq!(val["description"], "Open a VM terminal session in Discord");
-        let options = val["options"].as_array().expect("terminal should define options");
+        let options = val["options"]
+            .as_array()
+            .expect("terminal should define options");
         assert_eq!(options.len(), 1);
         assert_eq!(options[0]["name"], "command");
         assert_eq!(options[0]["required"], false);
@@ -566,21 +621,47 @@ mod tests {
     #[tokio::test]
     async fn test_notify_worker_missing_magpie_url() {
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, None, Some("secret"), 12345, "terminal").await;
+        let res =
+            notify_worker_launch_mode_client(&client, None, Some("secret"), 12345, "terminal")
+                .await;
         assert!(matches!(res, Err(LaunchModeError::MissingMagpieUrl)));
 
-        let res_empty = notify_worker_launch_mode_client(&client, Some("   "), Some("secret"), 12345, "terminal").await;
+        let res_empty = notify_worker_launch_mode_client(
+            &client,
+            Some("   "),
+            Some("secret"),
+            12345,
+            "terminal",
+        )
+        .await;
         assert!(matches!(res_empty, Err(LaunchModeError::MissingMagpieUrl)));
     }
 
     #[tokio::test]
     async fn test_notify_worker_missing_update_secret() {
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some("http://127.0.0.1"), None, 12345, "terminal").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some("http://127.0.0.1"),
+            None,
+            12345,
+            "terminal",
+        )
+        .await;
         assert!(matches!(res, Err(LaunchModeError::MissingUpdateSecret)));
 
-        let res_empty = notify_worker_launch_mode_client(&client, Some("http://127.0.0.1"), Some("   "), 12345, "terminal").await;
-        assert!(matches!(res_empty, Err(LaunchModeError::MissingUpdateSecret)));
+        let res_empty = notify_worker_launch_mode_client(
+            &client,
+            Some("http://127.0.0.1"),
+            Some("   "),
+            12345,
+            "terminal",
+        )
+        .await;
+        assert!(matches!(
+            res_empty,
+            Err(LaunchModeError::MissingUpdateSecret)
+        ));
     }
 
     async fn spawn_mock_server(
@@ -610,9 +691,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_notify_worker_success() {
-        let (base_url, handle) = spawn_mock_server(200, "OK", r#"{"success":true,"channel_id":"12345","mode":"terminal"}"#).await;
+        let (base_url, handle) = spawn_mock_server(
+            200,
+            "OK",
+            r#"{"success":true,"channel_id":"12345","mode":"terminal"}"#,
+        )
+        .await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("secret-token"), 12345, "terminal").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("secret-token"),
+            12345,
+            "terminal",
+        )
+        .await;
         let _ = handle.await;
         assert!(res.is_ok(), "Expected Ok(()), got {:?}", res);
     }
@@ -621,7 +714,14 @@ mod tests {
     async fn test_notify_worker_rejected_unauthorized() {
         let (base_url, handle) = spawn_mock_server(401, "Unauthorized", "Unauthorized").await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("bad-secret"), 12345, "terminal").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("bad-secret"),
+            12345,
+            "terminal",
+        )
+        .await;
         let _ = handle.await;
         match res {
             Err(LaunchModeError::Rejected { status, body }) => {
@@ -634,9 +734,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_notify_worker_rejected_bad_request() {
-        let (base_url, handle) = spawn_mock_server(400, "Bad Request", "Missing or invalid channel_id").await;
+        let (base_url, handle) =
+            spawn_mock_server(400, "Bad Request", "Missing or invalid channel_id").await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("secret"), 12345, "terminal").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("secret"),
+            12345,
+            "terminal",
+        )
+        .await;
         let _ = handle.await;
         match res {
             Err(LaunchModeError::Rejected { status, body }) => {
@@ -649,9 +757,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_notify_worker_rejected_service_unavailable() {
-        let (base_url, handle) = spawn_mock_server(503, "Service Unavailable", "Mode store unavailable").await;
+        let (base_url, handle) =
+            spawn_mock_server(503, "Service Unavailable", "Mode store unavailable").await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("secret"), 12345, "terminal").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("secret"),
+            12345,
+            "terminal",
+        )
+        .await;
         let _ = handle.await;
         match res {
             Err(LaunchModeError::Rejected { status, body }) => {
@@ -667,7 +783,14 @@ mod tests {
         // When worker returns 403 Forbidden with empty body, it should fallback to status canonical reason
         let (base_url, handle) = spawn_mock_server(403, "Forbidden", "").await;
         let client = reqwest::Client::new();
-        let res = notify_worker_launch_mode_client(&client, Some(&base_url), Some("secret"), 12345, "terminal").await;
+        let res = notify_worker_launch_mode_client(
+            &client,
+            Some(&base_url),
+            Some("secret"),
+            12345,
+            "terminal",
+        )
+        .await;
         let _ = handle.await;
         match res {
             Err(LaunchModeError::Rejected { status, body }) => {
@@ -707,7 +830,8 @@ mod tests {
             let mut buf = [0u8; 4096];
             let n = socket.read(&mut buf).await.unwrap();
             let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
-            let resp = r#"{"success":true,"channel_id":"12345","mode":"terminal","command":"htop"}"#;
+            let resp =
+                r#"{"success":true,"channel_id":"12345","mode":"terminal","command":"htop"}"#;
             let http_response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp.len(),
@@ -761,4 +885,3 @@ mod tests {
         }
     }
 }
-

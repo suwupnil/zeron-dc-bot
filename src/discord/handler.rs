@@ -1,13 +1,21 @@
+use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
+use crate::dashboard::DashboardEvent;
+use crate::db::NewMessage;
 use crate::discord::commands::{
-    close, effort, help, interrupt, magpie, mcp, model, resume, skills, spawn, status, terminal,
+    close, effort, help, interrupt, magpie, mcp, model, open, preview, research, resume, skills,
+    spawn, status, terminal,
 };
+use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
 use crate::discord::topic;
-use crate::state::{AppState, SessionOrigin};
+use crate::state::{AppState, MissedMessage, SessionOrigin};
 use serenity::all::{
-    ActivityData, Channel, ChannelType, Context, CreateMessage, EventHandler, GuildChannel,
-    GuildId, Interaction, Message, Ready,
+    ActionRowComponent, ActivityData, Channel, ChannelType, ComponentInteraction, Context,
+    CreateActionRow, CreateInputText, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CreateMessage, CreateModal, CurrentUser, EventHandler, GetMessages, GuildChannel, GuildId,
+    GuildMemberUpdateEvent, InputTextStyle, Interaction, Member, Message, ModalInteraction, Ready,
 };
+use std::collections::HashMap;
 use tracing::{debug, error, info, warn};
 
 fn extract_text_only(raw_content: &str) -> String {
@@ -62,7 +70,11 @@ fn format_media_summary(attachments: &[crate::media::MediaAttachment]) -> Option
         parts.push(format!(
             "{} {}",
             audio,
-            if audio == 1 { "voice note" } else { "voice notes" }
+            if audio == 1 {
+                "voice note"
+            } else {
+                "voice notes"
+            }
         ));
     }
     if files > 0 {
@@ -93,6 +105,216 @@ impl Handler {
     }
 }
 
+fn format_author_label(msg: &Message) -> String {
+    let display = msg
+        .member
+        .as_ref()
+        .and_then(|m| m.nick.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            msg.author
+                .global_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(&msg.author.name);
+    format!(
+        "{} (@{}, id: {})",
+        display,
+        msg.author.name,
+        msg.author.id.get()
+    )
+}
+
+async fn sync_discord_identity(
+    ctx: &Context,
+    state: &AppState,
+    msg: &Message,
+    guild_channel: Option<&GuildChannel>,
+) {
+    let author_id = msg.author.id.get();
+    let _ = state
+        .db
+        .upsert_discord_user(
+            author_id,
+            &msg.author.name,
+            msg.author.global_name.as_deref(),
+            msg.author.bot,
+        )
+        .await;
+
+    // Also upsert any mentioned users
+    for u in &msg.mentions {
+        let _ = state
+            .db
+            .upsert_discord_user(u.id.get(), &u.name, u.global_name.as_deref(), u.bot)
+            .await;
+    }
+
+    if let Some(gid) = msg.guild_id {
+        let gid_u64 = gid.get();
+
+        struct CachedMemberSnapshot {
+            uid: u64,
+            uname: String,
+            gname_u: Option<String>,
+            is_bot: bool,
+            nick: Option<String>,
+            roles_str: String,
+        }
+
+        // Extract cached guild snapshot without holding CacheRef across await
+        let cached_snapshot = ctx.cache.guild(gid).map(|g| {
+            let role_map: HashMap<u64, String> = g
+                .roles
+                .iter()
+                .map(|(rid, role)| (rid.get(), role.name.clone()))
+                .collect();
+            let allowed_members: Vec<CachedMemberSnapshot> = g
+                .members
+                .values()
+                .filter(|member| {
+                    if let Some(gc) = guild_channel {
+                        g.user_permissions_in(gc, member).view_channel()
+                    } else {
+                        true
+                    }
+                })
+                .take(50)
+                .map(|member| {
+                    let roles_str = member
+                        .roles
+                        .iter()
+                        .filter_map(|rid| role_map.get(&rid.get()).cloned())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    CachedMemberSnapshot {
+                        uid: member.user.id.get(),
+                        uname: member.user.name.clone(),
+                        gname_u: member.user.global_name.clone(),
+                        is_bot: member.user.bot,
+                        nick: member.nick.clone(),
+                        roles_str,
+                    }
+                })
+                .collect();
+            (
+                g.name.clone(),
+                g.owner_id.get(),
+                g.description.clone(),
+                role_map,
+                allowed_members,
+            )
+        });
+
+        let owner_id =
+            if let Some((gname, owner_id, desc, role_map, allowed_members)) = cached_snapshot {
+                let _ = state
+                    .db
+                    .upsert_guild_info(gid_u64, &gname, owner_id, desc.as_deref())
+                    .await;
+
+                for m in allowed_members {
+                    let _ = state
+                        .db
+                        .upsert_discord_user(m.uid, &m.uname, m.gname_u.as_deref(), m.is_bot)
+                        .await;
+                    let _ = state
+                        .db
+                        .upsert_guild_member(
+                            gid_u64,
+                            m.uid,
+                            m.nick.as_deref(),
+                            &m.roles_str,
+                            m.uid == owner_id,
+                        )
+                        .await;
+                }
+
+                if let Some(ref member) = msg.member {
+                    let roles_str = member
+                        .roles
+                        .iter()
+                        .filter_map(|rid| role_map.get(&rid.get()).cloned())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = state
+                        .db
+                        .upsert_guild_member(
+                            gid_u64,
+                            author_id,
+                            member.nick.as_deref(),
+                            &roles_str,
+                            author_id == owner_id,
+                        )
+                        .await;
+                }
+                Some(owner_id)
+            } else if let Ok(pg) = gid.to_partial_guild(&ctx.http).await {
+                let owner_id = pg.owner_id.get();
+                let _ = state
+                    .db
+                    .upsert_guild_info(gid_u64, &pg.name, owner_id, pg.description.as_deref())
+                    .await;
+                if let Some(ref member) = msg.member {
+                    let roles_str = member
+                        .roles
+                        .iter()
+                        .filter_map(|rid| pg.roles.get(rid).map(|r| r.name.clone()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = state
+                        .db
+                        .upsert_guild_member(
+                            gid_u64,
+                            author_id,
+                            member.nick.as_deref(),
+                            &roles_str,
+                            author_id == owner_id,
+                        )
+                        .await;
+                }
+                Some(owner_id)
+            } else {
+                None
+            };
+
+        // Ensure server owner user & guild member record is populated even if owner wasn't in cache
+        if let Some(oid) = owner_id {
+            if let Ok(owner_member) = gid.member(&ctx.http, oid).await {
+                let _ = state
+                    .db
+                    .upsert_discord_user(
+                        oid,
+                        &owner_member.user.name,
+                        owner_member.user.global_name.as_deref(),
+                        owner_member.user.bot,
+                    )
+                    .await;
+                let _ = state
+                    .db
+                    .upsert_guild_member(gid_u64, oid, owner_member.nick.as_deref(), "Owner", true)
+                    .await;
+            } else if let Ok(owner_user) = serenity::all::UserId::new(oid).to_user(&ctx.http).await
+            {
+                let _ = state
+                    .db
+                    .upsert_discord_user(
+                        oid,
+                        &owner_user.name,
+                        owner_user.global_name.as_deref(),
+                        owner_user.bot,
+                    )
+                    .await;
+                let _ = state
+                    .db
+                    .upsert_guild_member(gid_u64, oid, None, "Owner", true)
+                    .await;
+            }
+        }
+    }
+}
+
 #[serenity::async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
@@ -101,7 +323,7 @@ impl EventHandler for Handler {
             ready.user.name, ready.user.id
         );
 
-        ctx.set_activity(Some(ActivityData::watching("Zeron AI sessions")));
+        ctx.set_activity(Some(ActivityData::watching("Sidnorez AI sessions")));
 
         let commands = vec![
             spawn::register(),
@@ -113,6 +335,9 @@ impl EventHandler for Handler {
             mcp::register(),
             magpie::register(),
             terminal::register(),
+            open::register(),
+            preview::register(),
+            research::register(),
             status::register(),
             interrupt::register(),
             help::register(),
@@ -228,12 +453,12 @@ impl EventHandler for Handler {
         {
             Ok(session) => {
                 info!(
-                    "Forked Zeron side chat {} for thread '{}' (parent: {:?})",
+                    "Forked Sidnorez side chat {} for thread '{}' (parent: {:?})",
                     session.chat_id, thread.name, session.parent_chat_id
                 );
 
                 let intro = format!(
-                    "🧵 **Zeron Side Chat Initialized**\n\
+                    "🧵 **Sidnorez Side Chat Initialized**\n\
                      - **Side Chat ID:** `{}`\n\
                      - **Parent Chat ID:** `{}`\n\
                      - **Working Directory:** `{}`\n\
@@ -264,10 +489,18 @@ impl EventHandler for Handler {
                 );
                 let start_time = std::time::Instant::now();
 
-                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch if no zeron session is linked
+                // Requirement 4: Don't allow any command other than /spawn, /resume, /help, /magpie, /terminal, /launch, /open, /preview, /research if no session is linked
                 let requires_session = !matches!(
                     cmd_name,
-                    "spawn" | "resume" | "help" | "magpie" | "terminal" | "launch"
+                    "spawn"
+                        | "resume"
+                        | "help"
+                        | "magpie"
+                        | "terminal"
+                        | "launch"
+                        | "open"
+                        | "preview"
+                        | "research"
                 );
                 if requires_session {
                     let channel_id = command.channel_id.get();
@@ -278,7 +511,7 @@ impl EventHandler for Handler {
                     if !has_active_session {
                         let resp = serenity::all::CreateInteractionResponseMessage::new()
                             .content(
-                                "❌ No active Zeron session linked with this channel.\n\
+                                "❌ No active Sidnorez session linked with this channel.\n\
                                  Please use `/spawn <directory>` to start a new session or `/resume [session_id]` to resume one.",
                             )
                             .ephemeral(true);
@@ -302,6 +535,9 @@ impl EventHandler for Handler {
                     "mcp" => mcp::run(&ctx, &command, &self.state).await,
                     "magpie" => magpie::run(&ctx, &command, &self.state).await,
                     "terminal" | "launch" => terminal::run(&ctx, &command, &self.state).await,
+                    "open" => open::run(&ctx, &command, &self.state).await,
+                    "preview" => preview::run(&ctx, &command, &self.state).await,
+                    "research" => research::run(&ctx, &command, &self.state).await,
                     "status" => status::run(&ctx, &command, &self.state).await,
                     "interrupt" => interrupt::run(&ctx, &command, &self.state).await,
                     "help" => help::run(&ctx, &command).await,
@@ -369,13 +605,24 @@ impl EventHandler for Handler {
                 }
             }
 
+            Interaction::Component(component) => {
+                self.handle_component_interaction(&ctx, &component).await;
+            }
+
+            Interaction::Modal(modal) => {
+                self.handle_modal_interaction(&ctx, &modal).await;
+            }
+
             _ => {}
         }
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
-        // Ignore messages sent by bots
-        if msg.author.bot {
+        // Ignore messages sent by bots, unless allowed by the modular bot-tester harness
+        if msg.author.bot && !crate::test_harness::should_allow_bot_message(&ctx, &msg).await {
+            return;
+        }
+        if crate::test_harness::try_handle_command(&ctx, &msg, &self.state).await {
             return;
         }
 
@@ -426,24 +673,28 @@ impl EventHandler for Handler {
         }
 
         // Extract attachments and build media summary
-        let attachments = match crate::media::extract_attachments(
-            &msg,
-            &self.state.config,
-            &self.http_client,
-        )
-        .await
-        {
-            Ok(atts) => atts,
-            Err(e) => {
-                warn!("Failed to extract attachments from message {}: {}", msg.id, e);
-                Vec::new()
-            }
-        };
+        let attachments =
+            match crate::media::extract_attachments(&msg, &self.state.config, &self.http_client)
+                .await
+            {
+                Ok(atts) => atts,
+                Err(e) => {
+                    warn!(
+                        "Failed to extract attachments from message {}: {}",
+                        msg.id, e
+                    );
+                    Vec::new()
+                }
+            };
 
         let media_summary = format_media_summary(&attachments);
 
         // Check channel type
         let channel_info = msg.channel_id.to_channel(&ctx.http).await.ok();
+        let guild_channel_opt = match &channel_info {
+            Some(Channel::Guild(gc)) => Some(gc),
+            _ => None,
+        };
         let (channel_name, is_thread, parent_channel_id) = match &channel_info {
             Some(Channel::Guild(gc)) => {
                 let is_th = matches!(
@@ -457,25 +708,34 @@ impl EventHandler for Handler {
             _ => ("chat".to_string(), false, None),
         };
 
+        // Sync user identity, guild info, and channel-allowed members into SQLite
+        sync_discord_identity(&ctx, &self.state, &msg, guild_channel_opt).await;
+
+        let is_dm = msg.guild_id.is_none();
+
         let existing_session = self.state.get_session(channel_id).await;
         let is_active = existing_session.as_ref().is_some_and(|s| !s.is_closed);
 
         // If channel is not currently active / monitored
         if !is_active {
-            if is_mentioned && !is_thread {
-                // Requirement 2a: bot is tagged for the first time in a chat (or after /close)
-                // Spawns a casual archived session without any project.
+            if (is_mentioned && !is_thread) || is_dm {
+                // Requirement 2a: bot is tagged for the first time in a chat (or messaged directly in DM)
                 let guild_id = msg.guild_id.map(|g| g.get());
+                let session_label = if is_dm {
+                    format!("dm-{}", msg.author.name)
+                } else {
+                    channel_name.clone()
+                };
                 info!(
-                    "Spawning casual Zeron session for channel #{} due to @tag mention",
-                    channel_name
+                    "Spawning casual Sidnorez session for {} (is_dm={})",
+                    session_label, is_dm
                 );
                 if let Err(e) = self
                     .state
-                    .spawn_tag_session(channel_id, &channel_name, guild_id)
+                    .spawn_tag_session(channel_id, &session_label, guild_id)
                     .await
                 {
-                    error!("Failed to spawn casual tag session: {}", e);
+                    error!("Failed to spawn casual tag/DM session: {}", e);
                     let _ = msg
                         .reply(
                             &ctx.http,
@@ -484,17 +744,18 @@ impl EventHandler for Handler {
                         .await;
                     return;
                 }
-                // Update channel topic with model name on the first line
-                let _ = topic::update_channel_topic(&ctx, channel_id, &self.state).await;
+                if !is_dm {
+                    let _ = topic::update_channel_topic(&ctx, channel_id, &self.state).await;
+                }
             } else {
                 // Not mentioned or thread without session: do not monitor or respond
                 return;
             }
         }
 
-        // If channel IS active, but bot was NOT explicitly mentioned or replied-to:
+        // If channel IS active, but bot was NOT explicitly mentioned or replied-to (and not a DM):
         // Use the decision model (Cloudflare Workers AI or heuristic fallback)
-        if is_active && !is_explicit {
+        if is_active && !is_explicit && !is_dm {
             // Fetch last 10 messages from channel (excluding media, only sending text part)
             let get_msgs = serenity::all::GetMessages::new().limit(10);
             let history = msg
@@ -534,6 +795,39 @@ impl EventHandler for Handler {
                     "Decision model determined bot should not respond in channel {}",
                     channel_id
                 );
+                let missed_content = match (&text_content.is_empty(), &media_summary) {
+                    (false, Some(ms)) => format!("{} [{}]", text_content, ms),
+                    (false, None) => text_content,
+                    (true, Some(ms)) => format!("[{}]", ms),
+                    (true, None) => String::new(),
+                };
+                if !missed_content.is_empty() {
+                    let display = msg
+                        .member
+                        .as_ref()
+                        .and_then(|m| m.nick.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            msg.author
+                                .global_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .unwrap_or(&msg.author.name)
+                        .to_string();
+                    self.state
+                        .push_missed_message(
+                            channel_id,
+                            MissedMessage {
+                                author_name: display,
+                                username: msg.author.name.clone(),
+                                user_id: msg.author.id.get(),
+                                content: missed_content,
+                                timestamp: msg.timestamp.to_string(),
+                            },
+                        )
+                        .await;
+                }
                 return;
             }
         }
@@ -593,7 +887,7 @@ impl EventHandler for Handler {
         let typing = msg.channel_id.start_typing(&ctx.http);
 
         info!(
-            "Routing message from {} to Zeron session {} (origin: {:?}, kind: {}, attachments: {})",
+            "Routing message from {} to Sidnorez session {} (origin: {:?}, kind: {}, attachments: {})",
             msg.author.name,
             session.chat_id,
             session.origin,
@@ -601,14 +895,53 @@ impl EventHandler for Handler {
             attachments.len()
         );
 
-        let assembled_prompt = crate::media::prompt::build_zeron_prompt(
+        let author_label = format_author_label(&msg);
+        let mut assembled_prompt = crate::media::prompt::build_sidnorez_prompt(
             &clean_text_prompt,
             &attachments,
-            &msg.author.name,
+            &author_label,
         );
 
+        // Include reply-to context if the user is replying to another message
+        if let Some(ref ref_msg) = msg.referenced_message {
+            let ref_snippet: String = ref_msg.content.chars().take(180).collect();
+            if !ref_snippet.trim().is_empty() {
+                assembled_prompt = format!(
+                    "[Replying to {} (@{}, id: {}): \"{}\"]\n{}",
+                    ref_msg
+                        .author
+                        .global_name
+                        .as_deref()
+                        .unwrap_or(&ref_msg.author.name),
+                    ref_msg.author.name,
+                    ref_msg.author.id.get(),
+                    ref_snippet.trim(),
+                    assembled_prompt
+                );
+            }
+        }
+
+        // Prepend any messages that arrived while the decision model chose to stay silent
+        let missed = self.state.take_missed_messages(channel_id).await;
+        if !missed.is_empty() {
+            let missed_lines: Vec<String> = missed
+                .iter()
+                .map(|m| {
+                    format!(
+                        "- {} (@{}, id: {}): {}",
+                        m.author_name, m.username, m.user_id, m.content
+                    )
+                })
+                .collect();
+            assembled_prompt = format!(
+                "[Channel messages since your last reply (you stayed silent for these):]\n{}\n\n[Current message:]\n{}",
+                missed_lines.join("\n"),
+                assembled_prompt
+            );
+        }
+
         let formatted_user_msg = if let Some(handoff) = handoff_context_opt {
-            // If the user recently switched models/harnesses, inject the handoff context
+            // If the user recently switched models, inject the handoff context
             format!(
                 "{}\n\n[Current User Message]:\n{}",
                 handoff, assembled_prompt
@@ -619,95 +952,162 @@ impl EventHandler for Handler {
                 assembled_prompt
             )
         } else {
-            assembled_prompt
+            assembled_prompt.clone()
         };
 
-        // Send to Zeron MCP
+        // Send through BackendRouter and forward streaming events to Dashboard + throttled Discord progress card
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let dash_tx = self.state.dashboard_events.clone();
+        let progress_http = ctx.http.clone();
+        let progress_channel = msg.channel_id;
+        let forward_handle = tokio::spawn(async move {
+            use crate::agent::AgentEvent;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1200));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut status_msg_id: Option<serenity::all::MessageId> = None;
+            let mut phase = "Thinking...".to_string();
+            let mut tool_log: Vec<String> = Vec::new();
+            let mut dirty = false;
+            let started = std::time::Instant::now();
+
+            loop {
+                tokio::select! {
+                    maybe_ev = event_rx.recv() => {
+                        let Some(event) = maybe_ev else { break; };
+                        match &event {
+                            AgentEvent::ReasoningDelta(_) => {
+                                if phase != "Reasoning..." {
+                                    phase = "Reasoning...".to_string();
+                                    dirty = true;
+                                }
+                            }
+                            AgentEvent::TextDelta(_) => {
+                                if phase != "Drafting reply..." {
+                                    phase = "Drafting reply...".to_string();
+                                    dirty = true;
+                                }
+                            }
+                            AgentEvent::ToolCallStarted { name, args_preview, .. } => {
+                                let preview: String = args_preview.chars().take(60).collect();
+                                phase = format!("Running `{}`", name);
+                                tool_log.push(format!("⏳ `{}` {}", name, preview));
+                                if tool_log.len() > 5 {
+                                    tool_log.remove(0);
+                                }
+                                dirty = true;
+                            }
+                            AgentEvent::ToolCallFinished { name, ok, .. } => {
+                                let icon = if *ok { "✅" } else { "❌" };
+                                tool_log.push(format!("{} `{}`", icon, name));
+                                if tool_log.len() > 5 {
+                                    tool_log.remove(0);
+                                }
+                                dirty = true;
+                            }
+                            AgentEvent::StatusNote(note) => {
+                                phase = note.clone();
+                                dirty = true;
+                            }
+                        }
+                        let _ = dash_tx.send(DashboardEvent::AgentEvent { channel_id, event });
+                    }
+                    _ = ticker.tick(), if dirty => {
+                        dirty = false;
+                        let elapsed = started.elapsed().as_secs();
+                        let body = if tool_log.is_empty() {
+                            format!("**{}** ({}s)", phase, elapsed)
+                        } else {
+                            format!("**{}** ({}s)\n{}", phase, elapsed, tool_log.join("\n"))
+                        };
+                        let builder = serenity::all::CreateMessage::new().content(&body);
+                        match status_msg_id {
+                            None => {
+                                if let Ok(sent) = progress_channel.send_message(&progress_http, builder).await {
+                                    status_msg_id = Some(sent.id);
+                                }
+                            }
+                            Some(mid) => {
+                                let edit = serenity::all::EditMessage::new().content(&body);
+                                let _ = progress_channel.edit_message(&progress_http, mid, edit).await;
+                            }
+                        }
+                    }
+                }
+            }
+            status_msg_id
+        });
+
         let send_res = self
             .state
-            .zeron
-            .send_message(&session.chat_id, &formatted_user_msg, true)
+            .router
+            .send_turn(&session, &formatted_user_msg, event_tx)
             .await;
 
+        let progress_msg_id = forward_handle.await.ok().flatten();
+        if let Some(mid) = progress_msg_id {
+            let _ = msg.channel_id.delete_message(&ctx.http, mid).await;
+        }
         drop(typing);
 
         match send_res {
-            Ok(resp) => {
+            Ok(output) => {
                 let is_spawn_origin = session.origin == SessionOrigin::Spawn;
+                let mut reply_text = output.reply;
+                let mut reasoning_opt = output
+                    .reasoning
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty());
 
-                // Read latest chat transcript messages including reasoning when origin is Spawn
-                let (reply_text, reasoning_opt) = match self
-                    .state
-                    .zeron
-                    .read_chat(&session.chat_id, 5, is_spawn_origin)
-                    .await
+                // Fetch latest assistant reasoning/text if reasoning wasn't inline
+                if is_spawn_origin
+                    && reasoning_opt.is_none()
+                    && !session.harness.eq_ignore_ascii_case("rig")
                 {
-                    Ok(transcript) => {
+                    if let Ok(records) = self.state.router.read_history(&session, 5).await {
                         let mut assistant_texts = Vec::new();
-                        let mut latest_reasoning = None;
-
-                        // Walk backwards from newest message to collect only the assistant's
-                        // response to the current turn (stopping when reaching the user message)
-                        for m in transcript.messages.iter().rev() {
-                            if let Some(role) = m.get("role").and_then(|r| r.as_str()) {
-                                if role == "assistant" {
-                                    if latest_reasoning.is_none() {
-                                        if let Some(r) = m.get("reasoning").and_then(|r| r.as_str())
-                                        {
-                                            let trimmed_r = r.trim();
-                                            if !trimmed_r.is_empty() {
-                                                latest_reasoning = Some(trimmed_r.to_string());
-                                            }
+                        for m in records.iter().rev() {
+                            if m.role == "assistant" {
+                                if reasoning_opt.is_none() {
+                                    if let Some(ref r) = m.reasoning {
+                                        let trimmed_r = r.trim();
+                                        if !trimmed_r.is_empty() {
+                                            reasoning_opt = Some(trimmed_r.to_string());
                                         }
                                     }
-
-                                    if let Some(text) = m.get("text").and_then(|t| t.as_str()) {
-                                        assistant_texts.push(text.to_string());
-                                    } else if let Some(c) =
-                                        m.get("content").and_then(|c| c.as_str())
-                                    {
-                                        assistant_texts.push(c.to_string());
-                                    }
-                                } else if role == "user" {
-                                    break;
                                 }
+                                if !m.content.trim().is_empty() {
+                                    assistant_texts.push(m.content.clone());
+                                }
+                            } else if m.role == "user" {
+                                break;
                             }
                         }
-
-                        assistant_texts.reverse();
-
-                        let txt = if !assistant_texts.is_empty() {
-                            assistant_texts.join("\n\n")
-                        } else if let Some(r) = resp.reply {
-                            r
-                        } else {
-                            "*(Action executed by Zeron)*".to_string()
-                        };
-
-                        (txt, latest_reasoning)
+                        if reply_text.trim().is_empty() && !assistant_texts.is_empty() {
+                            assistant_texts.reverse();
+                            reply_text = assistant_texts.join("\n\n");
+                        }
                     }
-                    Err(_) => (
-                        resp.reply
-                            .unwrap_or_else(|| "*(Turn finished in Zeron)*".to_string()),
-                        None,
-                    ),
-                };
+                }
 
                 // Requirement 5: show thought process in Discord only in chats spawned by /spawn
                 // All thought lines prefixed with -# so that it appears small in Discord
                 let mut full_output = String::new();
                 if is_spawn_origin {
-                    if let Some(reasoning) = reasoning_opt {
-                        let trimmed = reasoning.trim();
-                        if !trimmed.is_empty() {
-                            for line in trimmed.lines() {
-                                let l = line.trim();
-                                if l.is_empty() {
-                                    full_output.push_str("-# \n");
-                                } else {
-                                    full_output.push_str(&format!("-# {}\n", l));
+                    if let Some(ref reasoning) = reasoning_opt {
+                        let mut last_blank = false;
+                        for line in reasoning.lines() {
+                            let l = line.trim();
+                            if l.is_empty() {
+                                if !last_blank && !full_output.is_empty() {
+                                    full_output.push('\n');
+                                    last_blank = true;
                                 }
+                            } else {
+                                full_output.push_str(&format!("-# {}\n", l));
+                                last_blank = false;
                             }
+                        }
+                        if !full_output.ends_with("\n\n") {
                             full_output.push('\n');
                         }
                     }
@@ -723,32 +1123,404 @@ impl EventHandler for Handler {
                     serenity::all::MessageType::Regular | serenity::all::MessageType::InlineReply
                 );
 
+                // Only reply-reference the original message if newer messages have been posted after it in the channel.
+                // If it's the last message in the channel, send a normal message to avoid visual clutter.
+                let has_newer_messages = if can_reference {
+                    matches!(
+                        msg.channel_id
+                            .messages(&ctx.http, GetMessages::new().after(msg.id).limit(1))
+                            .await,
+                        Ok(list) if !list.is_empty()
+                    )
+                } else {
+                    false
+                };
+
+                let mut first_sent_msg_id: Option<u64> = None;
                 let chunks = MessageChunker::split_message(&full_output, 1950);
                 for (i, chunk) in chunks.iter().enumerate() {
                     if chunk.trim().is_empty() {
                         continue;
                     }
                     let mut create_msg = CreateMessage::new().content(chunk);
-                    if i == 0 && can_reference {
+                    if i == 0 && can_reference && has_newer_messages {
                         create_msg = create_msg.reference_message(&msg);
                     }
-                    if let Err(e) = msg.channel_id.send_message(&ctx.http, create_msg).await {
-                        warn!("Failed to send Discord reply with reference: {}. Retrying without reference...", e);
-                        let fallback_msg = CreateMessage::new().content(chunk);
-                        if let Err(fe) = msg.channel_id.send_message(&ctx.http, fallback_msg).await
-                        {
-                            error!("Failed to send Discord reply chunk: {}", fe);
+                    match msg.channel_id.send_message(&ctx.http, create_msg).await {
+                        Ok(sent) => {
+                            if first_sent_msg_id.is_none() {
+                                first_sent_msg_id = Some(sent.id.get());
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Failed to send Discord reply with reference: {}. Retrying without reference...", e);
+                            let fallback_msg = CreateMessage::new().content(chunk);
+                            match msg.channel_id.send_message(&ctx.http, fallback_msg).await {
+                                Ok(sent) => {
+                                    if first_sent_msg_id.is_none() {
+                                        first_sent_msg_id = Some(sent.id.get());
+                                    }
+                                }
+                                Err(fe) => {
+                                    error!("Failed to send Discord reply chunk: {}", fe);
+                                }
+                            }
                         }
                     }
                 }
+
+                // Persist user & assistant messages in SQLite for multi-turn memory, handoff, and Dashboard transcripts
+                let tool_calls_json = if output.tool_calls.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&output.tool_calls).ok()
+                };
+                if let Err(e) = self
+                    .state
+                    .db
+                    .append_message(NewMessage {
+                        channel_id,
+                        chat_id: &session.chat_id,
+                        role: "user",
+                        author_name: Some(&msg.author.name),
+                        content: &assembled_prompt,
+                        reasoning: None,
+                        tool_calls_json: None,
+                        attachments_json: None,
+                        discord_message_id: Some(msg.id.get()),
+                        created_at: None,
+                    })
+                    .await
+                {
+                    warn!("Failed to persist user message in SQLite: {}", e);
+                }
+                let persisted_reply = if reply_text.trim().is_empty() {
+                    "*(Done)*"
+                } else {
+                    reply_text.as_str()
+                };
+                if let Err(e) = self
+                    .state
+                    .db
+                    .append_message(NewMessage {
+                        channel_id,
+                        chat_id: &session.chat_id,
+                        role: "assistant",
+                        author_name: Some("Sidnorez"),
+                        content: persisted_reply,
+                        reasoning: reasoning_opt.as_deref(),
+                        tool_calls_json: tool_calls_json.as_deref(),
+                        attachments_json: None,
+                        discord_message_id: first_sent_msg_id,
+                        created_at: None,
+                    })
+                    .await
+                {
+                    warn!("Failed to persist assistant message in SQLite: {}", e);
+                }
             }
             Err(e) => {
-                error!("Zeron send_message error: {}", e);
+                error!("Agent send_turn error: {}", e);
                 let err_msg = format!(
-                    "⚠️ **Zeron Error:** {}\nPlease verify that Zeron Engine is running locally.",
+                    "⚠️ **Agent Error:** {}\nPlease verify your Magpie gateway is running.",
                     e
                 );
                 let _ = msg.reply(&ctx.http, err_msg).await;
+            }
+        }
+    }
+
+    async fn guild_member_update(
+        &self,
+        ctx: Context,
+        _old_if_available: Option<Member>,
+        _new: Option<Member>,
+        event: GuildMemberUpdateEvent,
+    ) {
+        let uid = event.user.id.get();
+        let gid = event.guild_id.get();
+        let _ = self
+            .state
+            .db
+            .upsert_discord_user(
+                uid,
+                &event.user.name,
+                event.user.global_name.as_deref(),
+                event.user.bot,
+            )
+            .await;
+
+        let (roles_str, is_owner) = ctx
+            .cache
+            .guild(event.guild_id)
+            .map(|g| {
+                let roles = event
+                    .roles
+                    .iter()
+                    .filter_map(|rid| g.roles.get(rid).map(|r| r.name.clone()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (roles, g.owner_id.get() == uid)
+            })
+            .unwrap_or_else(|| (String::new(), false));
+
+        let _ = self
+            .state
+            .db
+            .upsert_guild_member(gid, uid, event.nick.as_deref(), &roles_str, is_owner)
+            .await;
+    }
+
+    async fn user_update(&self, _ctx: Context, _old: Option<CurrentUser>, new: CurrentUser) {
+        let _ = self
+            .state
+            .db
+            .upsert_discord_user(new.id.get(), &new.name, new.global_name.as_deref(), new.bot)
+            .await;
+    }
+}
+
+impl Handler {
+    async fn handle_component_interaction(&self, ctx: &Context, component: &ComponentInteraction) {
+        let custom_id = component.data.custom_id.as_str();
+        let actor_id = component.user.id.get();
+        let is_guild_moderator = component
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.manage_guild() || p.administrator());
+
+        if let Some(port_str) = custom_id.strip_prefix("sidnorez_launch_preview:") {
+            if let Ok(port) = port_str.trim().parse::<u16>() {
+                let _ = crate::discord::commands::terminal::notify_worker_preview_mode(
+                    &self.state,
+                    component.channel_id.get(),
+                    port,
+                )
+                .await;
+                if component
+                    .create_response(&ctx.http, CreateInteractionResponse::LaunchActivity)
+                    .await
+                    .is_err()
+                {
+                    let msg = CreateInteractionResponseMessage::new()
+                        .content(format!(
+                            "🌐 Preview proxy ready for `localhost:{}`. Run `/preview port:{}` to open in Discord Activity.",
+                            port, port
+                        ))
+                        .ephemeral(true);
+                    let _ = component
+                        .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                        .await;
+                }
+            }
+            return;
+        }
+
+        if let Some(id) = custom_id
+            .strip_prefix("v2:approve:")
+            .or_else(|| custom_id.strip_prefix("v2:deny:"))
+        {
+            let approved = custom_id.starts_with("v2:approve:");
+            match self
+                .state
+                .bridge
+                .resolve_approval(id, actor_id, is_guild_moderator, approved, None)
+                .await
+            {
+                Ok(req) => {
+                    let decision = if approved {
+                        ApprovalDecision::Approved {
+                            resolved_by: actor_id,
+                        }
+                    } else {
+                        ApprovalDecision::Denied {
+                            resolved_by: actor_id,
+                            reason: None,
+                        }
+                    };
+                    let updated = components_v2::build_approval_card(&req, Some(&decision));
+                    if let Err(e) = components_v2::update_v2_interaction(
+                        &ctx.http,
+                        component.id,
+                        &component.token,
+                        &updated,
+                    )
+                    .await
+                    {
+                        warn!("Failed to update approval card {}: {}", req.id, e);
+                    }
+
+                    let payload_json = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
+                    let response_json =
+                        serde_json::to_string(&decision).unwrap_or_else(|_| "{}".into());
+                    let status = if approved { "approved" } else { "denied" };
+                    let _ = self
+                        .state
+                        .db
+                        .upsert_tool_approval_resolution(
+                            &req.id,
+                            req.channel_id,
+                            Some(actor_id),
+                            "approval",
+                            &req.tool_name,
+                            &payload_json,
+                            status,
+                            Some(&response_json),
+                            req.created_at_ms,
+                            Some(now_epoch_ms()),
+                        )
+                        .await;
+
+                    let _ = self
+                        .state
+                        .dashboard_events
+                        .send(DashboardEvent::ApprovalResolved {
+                            id: req.id,
+                            approved,
+                            resolved_by: actor_id,
+                            reason: None,
+                        });
+                }
+                Err(e) => {
+                    let msg = CreateInteractionResponseMessage::new()
+                        .content(format!("❌ {}", e))
+                        .ephemeral(true);
+                    let _ = component
+                        .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                        .await;
+                }
+            }
+            return;
+        }
+
+        if let Some(id) = custom_id.strip_prefix("v2:open_modal:") {
+            let Some(req) = self.state.bridge.get_modal(id).await else {
+                let msg = CreateInteractionResponseMessage::new()
+                    .content("❌ This form request has expired or was already submitted.")
+                    .ephemeral(true);
+                let _ = component
+                    .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                    .await;
+                return;
+            };
+
+            if !is_authorized_actor(req.authorized_user_id, actor_id, is_guild_moderator) {
+                let msg = CreateInteractionResponseMessage::new()
+                    .content("❌ You are not authorized to open this form.")
+                    .ephemeral(true);
+                let _ = component
+                    .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                    .await;
+                return;
+            }
+
+            let mut rows = Vec::new();
+            for field in req.fields.iter().take(5) {
+                let style = if field.paragraph {
+                    InputTextStyle::Paragraph
+                } else {
+                    InputTextStyle::Short
+                };
+                let mut input = CreateInputText::new(style, &field.label, &field.custom_id)
+                    .required(field.required);
+                if let Some(ref ph) = field.placeholder {
+                    input = input.placeholder(ph);
+                }
+                if let Some(ref def) = field.value {
+                    input = input.value(def);
+                }
+                if let Some(min_len) = field.min_length {
+                    input = input.min_length(min_len);
+                }
+                if let Some(max_len) = field.max_length {
+                    input = input.max_length(max_len);
+                }
+                rows.push(CreateActionRow::InputText(input));
+            }
+
+            let modal = CreateModal::new(format!("v2:modal_submit:{}", req.id), &req.title)
+                .components(rows);
+            if let Err(e) = component
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await
+            {
+                warn!("Failed to open modal {}: {}", req.id, e);
+            }
+        }
+    }
+
+    async fn handle_modal_interaction(&self, ctx: &Context, modal: &ModalInteraction) {
+        let custom_id = modal.data.custom_id.as_str();
+        let Some(id) = custom_id.strip_prefix("v2:modal_submit:") else {
+            return;
+        };
+
+        let actor_id = modal.user.id.get();
+        let is_guild_moderator = modal
+            .member
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .is_some_and(|p| p.manage_guild() || p.administrator());
+
+        let mut values = HashMap::new();
+        for row in &modal.data.components {
+            for comp in &row.components {
+                if let ActionRowComponent::InputText(input) = comp {
+                    values.insert(
+                        input.custom_id.clone(),
+                        input.value.clone().unwrap_or_default(),
+                    );
+                }
+            }
+        }
+
+        match self
+            .state
+            .bridge
+            .resolve_modal(id, actor_id, is_guild_moderator, values.clone())
+            .await
+        {
+            Ok(req) => {
+                let updated = components_v2::build_modal_trigger_card(&req, Some(actor_id), false);
+                if components_v2::update_v2_interaction(&ctx.http, modal.id, &modal.token, &updated)
+                    .await
+                    .is_err()
+                {
+                    let msg = CreateInteractionResponseMessage::new()
+                        .content("✅ Form submitted.")
+                        .ephemeral(true);
+                    let _ = modal
+                        .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                        .await;
+                }
+
+                let payload_json = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
+                let response_json = serde_json::to_string(&values).unwrap_or_else(|_| "{}".into());
+                let _ = self
+                    .state
+                    .db
+                    .upsert_tool_approval_resolution(
+                        &req.id,
+                        req.channel_id,
+                        Some(actor_id),
+                        "modal",
+                        &req.title,
+                        &payload_json,
+                        "submitted",
+                        Some(&response_json),
+                        req.created_at_ms,
+                        Some(now_epoch_ms()),
+                    )
+                    .await;
+            }
+            Err(e) => {
+                let msg = CreateInteractionResponseMessage::new()
+                    .content(format!("❌ {}", e))
+                    .ephemeral(true);
+                let _ = modal
+                    .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                    .await;
             }
         }
     }

@@ -8,12 +8,12 @@ use serenity::all::{
 
 pub fn register() -> CreateCommand {
     CreateCommand::new("resume")
-        .description("Resume monitoring a Zeron session in this channel")
+        .description("Resume monitoring a Sidnorez session in this channel")
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::String,
                 "session_id",
-                "Optional Zeron session ID to resume or switch to",
+                "Optional Sidnorez session ID to resume or switch to",
             )
             .required(false),
         )
@@ -36,18 +36,18 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
             let _ = topic::update_channel_topic(ctx, channel_id, state).await;
 
             let edit = EditInteractionResponse::new().content(format!(
-                "▶️ **Zeron Session Resumed**\n\
+                "▶️ **Sidnorez Session Resumed**\n\
                  - **Session ID:** `{}`\n\
                  - **Kind:** `{}`\n\
                  - **Directory:** `{}`\n\
-                 - **Harness:** `{}`\n\
                  - **Active Model:** `{}`\n\
+                 - **Effort:** `{}`\n\
                  Monitoring has resumed for this channel.",
                 session.chat_id,
                 session.kind,
                 session.project_dir,
-                session.harness,
-                session.model.as_deref().unwrap_or("harness default")
+                session.model.as_deref().unwrap_or("default"),
+                session.effort.as_deref().unwrap_or("default")
             ));
             command.edit_response(&ctx.http, edit).await?;
         }

@@ -1,8 +1,8 @@
-use zeron_dc_bot::discord::formatter::MessageChunker;
+use sidnorez::discord::formatter::MessageChunker;
 
 #[test]
 fn test_short_message_remains_single_chunk() {
-    let msg = "Hello from Zeron bot!";
+    let msg = "Hello from Sidnorez bot!";
     let chunks = MessageChunker::split_message(msg, 2000);
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0], msg);
@@ -44,4 +44,66 @@ fn test_long_single_line() {
     for chunk in chunks {
         assert_eq!(chunk.len(), 100);
     }
+}
+
+#[test]
+fn test_format_tables_3_columns_option_3() {
+    let input = "\
+Here is the summary:
+
+| Feature | Supported | Latency |
+| :--- | :--- | :--- |
+| Vector Search | Yes | 12ms |
+| Image OCR | Yes | 450ms |
+| Audio STT | Yes | 320ms |
+
+Hope this helps!";
+
+    let formatted = MessageChunker::format_tables(input);
+
+    assert!(!formatted.contains("| Feature | Supported | Latency |"));
+    assert!(!formatted.contains("| :--- | :--- | :--- |"));
+    assert!(formatted.contains("> **Vector Search**"));
+    assert!(formatted.contains("> • Supported: Yes • Latency: 12ms"));
+    assert!(formatted.contains("> **Image OCR**"));
+    assert!(formatted.contains("> • Supported: Yes • Latency: 450ms"));
+    assert!(formatted.contains("> **Audio STT**"));
+    assert!(formatted.contains("> • Supported: Yes • Latency: 320ms"));
+    assert!(formatted.starts_with("Here is the summary:\n\n"));
+    assert!(formatted.ends_with("\n\nHope this helps!"));
+}
+
+#[test]
+fn test_format_tables_2_columns_key_value() {
+    let input = "\
+| Setting | Value |
+| --- | --- |
+| Model | devin/swe-2-flash |
+| Effort | High |";
+
+    let formatted = MessageChunker::format_tables(input);
+
+    assert!(!formatted.contains("| Setting | Value |"));
+    assert!(formatted.contains("> • **Model**: devin/swe-2-flash"));
+    assert!(formatted.contains("> • **Effort**: High"));
+}
+
+#[test]
+fn test_format_tables_preserves_inside_code_block() {
+    let input = "\
+```markdown
+| Col 1 | Col 2 |
+| --- | --- |
+| A | B |
+```";
+
+    let formatted = MessageChunker::format_tables(input);
+    assert_eq!(formatted, input);
+}
+
+#[test]
+fn test_format_tables_ignores_pipe_in_normal_text() {
+    let input = "Run `cat file | grep foo | sort` to view output.";
+    let formatted = MessageChunker::format_tables(input);
+    assert_eq!(formatted, input);
 }

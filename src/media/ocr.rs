@@ -155,7 +155,9 @@ pub async fn ocr_image(
             if let Ok(ref r) = resp {
                 if r.status() == reqwest::StatusCode::UNAUTHORIZED {
                     if let Some(ref rt) = config.cloudflare_refresh_token {
-                        warn!("Cloudflare OCR received 401 Unauthorized. Attempting OAuth refresh...");
+                        warn!(
+                            "Cloudflare OCR received 401 Unauthorized. Attempting OAuth refresh..."
+                        );
                         if let Some(new_token) = refresh_cloudflare_oauth_token(rt, client).await {
                             active_token = new_token;
                             resp = client

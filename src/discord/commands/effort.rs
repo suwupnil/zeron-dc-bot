@@ -30,8 +30,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
     let level_name = match level_option {
         Some(lvl) => lvl.trim(),
         None => {
-            let edit = EditInteractionResponse::new()
-                .content("❌ Missing required argument: `level`");
+            let edit =
+                EditInteractionResponse::new().content("❌ Missing required argument: `level`");
             command.edit_response(&ctx.http, edit).await?;
             return Ok(());
         }
@@ -44,7 +44,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         Some(s) if !s.is_closed => state.set_effort(channel_id, level_name).await?,
         _ => {
             let edit = EditInteractionResponse::new().content(
-                "❌ No active Zeron session found for this channel.\n\
+                "❌ No active Sidnorez session found for this channel.\n\
                  Use `/spawn <directory>` to spawn a project session or tag the bot to start a conversation.",
             );
             command.edit_response(&ctx.http, edit).await?;
@@ -52,13 +52,12 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         }
     };
 
-    // Update topic to reflect <harness>/<model>.<effort>
+    // Update topic to reflect <model>.<effort>
     let _ = crate::discord::topic::update_channel_topic(ctx, channel_id, state).await;
 
     let edit = EditInteractionResponse::new().content(format!(
-        "Effort level set to `{}`. Topic updated to `{}/{}.{}`",
+        "Effort level set to `{}`. Topic updated to `{}.{}`",
         level_name,
-        session.harness,
         session.model.as_deref().unwrap_or("default"),
         level_name
     ));
@@ -90,14 +89,15 @@ pub async fn autocomplete(
     let channel_id = autocomplete.channel_id.get();
     let session = state.get_session(channel_id).await;
 
-    let (harness, model) = match &session {
-        Some(s) => (s.harness.clone(), s.model.clone()),
-        None => (state.config.default_harness.clone(), None),
+    let harness = state.get_preferred_harness().await;
+    let model = match session.as_ref().and_then(|s| s.model.clone()) {
+        Some(m) if !m.trim().is_empty() && !m.eq_ignore_ascii_case("default") => Some(m),
+        _ => state.get_preferred_model_for_harness(&harness).await,
     };
 
     let mut levels: Vec<String> = Vec::new();
 
-    if let Ok(models) = state.zeron.list_models(&harness).await {
+    if let Ok(models) = state.router.list_models(&harness).await {
         if let Some(target_model) = model {
             if let Some(m) = models.iter().find(|m| m.id == target_model) {
                 levels = m.reasoning_levels.clone();
@@ -105,14 +105,6 @@ pub async fn autocomplete(
         }
         if levels.is_empty() && !models.is_empty() {
             levels = models[0].reasoning_levels.clone();
-        }
-    }
-
-    if levels.is_empty() {
-        if let Ok(harnesses) = state.zeron.list_harnesses().await {
-            if let Some(h) = harnesses.iter().find(|h| h.id == harness) {
-                levels = h.reasoning_levels.clone();
-            }
         }
     }
 

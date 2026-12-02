@@ -15,11 +15,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
 
     let content = match session {
         Some(s) => {
-            let live_chat = state.zeron.get_chat(&s.chat_id).await.ok();
-            let live_status = live_chat
-                .as_ref()
-                .and_then(|c| c.status.as_deref())
-                .unwrap_or("idle");
+            let backend = state.router.backend_for_session(&s);
+            let live_status = format!("native ({})", backend.backend_id());
 
             let parent_info = if let Some(ref parent_id) = s.parent_chat_id {
                 format!("\n- **Parent Chat:** `{}` (Branch / Side Chat)", parent_id)
@@ -45,14 +42,14 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
             };
 
             format!(
-                "📊 **Zeron Session Status**\n\
+                "📊 **Sidnorez Session Status**\n\
                  - **Chat ID:** `{}`\n\
                  - **Origin:** {}\n\
                  - **Monitoring:** {}\n\
                  - **Kind:** `{}`{}\n\
                  - **Live Status:** `{}`\n\
-                 - **Harness:** `{}`\n\
                  - **Active Model:** `{}`\n\
+                 - **Effort:** `{}`\n\
                  - **Project Directory:** `{}`\n\
                  - **Decision Model:** {}",
                 s.chat_id,
@@ -61,14 +58,14 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                 s.kind,
                 parent_info,
                 live_status,
-                s.harness,
-                s.model.as_deref().unwrap_or("harness default"),
+                s.model.as_deref().unwrap_or("default"),
+                s.effort.as_deref().unwrap_or("default"),
                 if s.project_dir.is_empty() { "No directory" } else { &s.project_dir },
                 decision_model_desc,
             )
         }
         None => {
-            "ℹ️ No Zeron session linked to this channel yet.\n\
+            "ℹ️ No Sidnorez session linked to this channel yet.\n\
              Use `/spawn <directory>` to start a project session, or @mention the bot to start a casual conversation.".to_string()
         }
     };
