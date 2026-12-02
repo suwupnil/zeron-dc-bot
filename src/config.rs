@@ -38,6 +38,7 @@ pub struct Config {
     pub magpie_memory_mcp_url: Option<String>,
     pub sqlite_db_path: PathBuf,
     pub internal_http_bind: String,
+    pub mcp_auth_token: String,
     pub dashboard_secret: String,
     pub approval_timeout_secs: u64,
     pub github_token: Option<String>,
@@ -82,6 +83,7 @@ impl Default for Config {
             magpie_memory_mcp_url: None,
             sqlite_db_path: PathBuf::from("./sidnorez.db"),
             internal_http_bind: "127.0.0.1:7690".to_string(),
+            mcp_auth_token: "test-mcp-token".to_string(),
             dashboard_secret: "test-dashboard-secret".to_string(),
             approval_timeout_secs: 300,
             github_token: None,
@@ -249,6 +251,9 @@ impl Config {
         let internal_http_bind =
             non_empty_env("INTERNAL_HTTP_BIND").unwrap_or_else(|| "127.0.0.1:7690".to_string());
 
+        let mcp_auth_token =
+            non_empty_env("MCP_AUTH_TOKEN").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
         let dashboard_secret =
             non_empty_env("DASHBOARD_SECRET").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
@@ -298,6 +303,7 @@ impl Config {
             magpie_memory_mcp_url,
             sqlite_db_path,
             internal_http_bind,
+            mcp_auth_token,
             dashboard_secret,
             approval_timeout_secs,
             github_token,

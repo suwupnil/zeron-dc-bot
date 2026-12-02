@@ -69,6 +69,20 @@ pub struct SessionData {
     pub handoff_context: Option<String>,
 }
 
+fn local_mcp_url(bind: &str) -> String {
+    let trimmed = bind.trim();
+    let host_port = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{}", port)
+    } else if let Some(port) = trimmed.strip_prefix("[::]:") {
+        format!("127.0.0.1:{}", port)
+    } else if let Some(port) = trimmed.strip_prefix(":::") {
+        format!("127.0.0.1:{}", port)
+    } else {
+        trimmed.to_string()
+    };
+    format!("http://{}/mcp", host_port)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MissedMessage {
     pub author_name: String,
@@ -135,8 +149,12 @@ impl AppState {
                 .with_mcp_endpoint(memory_mcp_url.clone(), config.magpie_gateway_key.clone());
         }
         if !config.discord_token.trim().is_empty() {
-            rig_backend =
-                rig_backend.with_http(Arc::new(serenity::http::Http::new(&config.discord_token)));
+            rig_backend = rig_backend
+                .with_http(Arc::new(serenity::http::Http::new(&config.discord_token)))
+                .with_mcp_endpoint(
+                    local_mcp_url(&config.internal_http_bind),
+                    Some(config.mcp_auth_token.clone()),
+                );
         }
         let router = BackendRouter::new(Arc::new(rig_backend));
 

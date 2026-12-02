@@ -7,6 +7,7 @@ use sidnorez::config::Config;
 use sidnorez::dashboard::{dashboard_router, DashboardEvent, DashboardState};
 use sidnorez::discord::handler::Handler;
 use sidnorez::github::sync::sync_repo_to_db;
+use sidnorez::mcp_server::mcp_router;
 use sidnorez::state::AppState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,18 +97,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Start combined internal Axum HTTP server (/dashboard, /healthz)
+    // Start combined internal Axum HTTP server (/mcp, /dashboard, /healthz)
     let discord_http = Arc::new(serenity::http::Http::new(&config.discord_token));
     let dashboard_state = DashboardState::new(state.clone(), Arc::new(state.bridge.clone()))
-        .with_discord_http(discord_http);
+        .with_discord_http(discord_http.clone());
+    let mcp_app = mcp_router(
+        discord_http,
+        state.bridge.clone(),
+        state.db.clone(),
+        config.mcp_auth_token.clone(),
+    );
     let internal_app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .merge(mcp_app)
         .merge(dashboard_router(dashboard_state));
 
     match tokio::net::TcpListener::bind(&config.internal_http_bind).await {
         Ok(listener) => {
             info!(
-                "Internal HTTP server (/dashboard, /healthz) listening on {}",
+                "Internal HTTP server (/mcp, /dashboard, /healthz) listening on {}",
                 config.internal_http_bind
             );
             tokio::spawn(async move {
