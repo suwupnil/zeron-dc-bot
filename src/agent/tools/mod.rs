@@ -27,6 +27,16 @@ pub enum WorkspaceToolError {
     Execution(String),
 }
 
+impl From<WorkspaceToolError> for rig_core::tool::ToolExecutionError {
+    fn from(err: WorkspaceToolError) -> Self {
+        match err {
+            WorkspaceToolError::InvalidPath(msg) => Self::invalid_args(msg),
+            WorkspaceToolError::Denied(msg) => Self::permission_denied(msg),
+            WorkspaceToolError::Execution(msg) => Self::other(msg),
+        }
+    }
+}
+
 /// Optional headless/mockable approval hook for unit tests or programmatic gates.
 #[async_trait::async_trait]
 pub trait ApprovalHook: Send + Sync {

@@ -42,7 +42,7 @@ impl Tool for SkillReadTool {
     const NAME: &'static str = "skill_read";
     type Args = SkillReadArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Load the full SKILL.md instructions for an available skill by name.".to_string()
@@ -63,10 +63,9 @@ impl Tool for SkillReadTool {
     ) -> Result<Self::Output, Self::Error> {
         let name = args.name.trim();
         if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-            return Err(WorkspaceToolError::InvalidPath(format!(
-                "Invalid skill name '{}'",
-                name
-            )));
+            return Err(
+                WorkspaceToolError::InvalidPath(format!("Invalid skill name '{}'", name)).into(),
+            );
         }
 
         if let Some(record) = self
@@ -120,10 +119,7 @@ impl Tool for SkillReadTool {
             }
         }
 
-        Err(WorkspaceToolError::Execution(format!(
-            "Skill '{}' not found",
-            name
-        )))
+        Err(WorkspaceToolError::Execution(format!("Skill '{}' not found", name)).into())
     }
 }
 

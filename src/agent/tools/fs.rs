@@ -63,7 +63,7 @@ impl Tool for ReadFileTool {
     const NAME: &'static str = "read_file";
     type Args = ReadFileArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Read a UTF-8 text file inside the workspace, optionally bounded by start_line and end_line (1-indexed)."
@@ -150,7 +150,7 @@ impl Tool for ListDirTool {
     const NAME: &'static str = "list_dir";
     type Args = ListDirArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "List files and subdirectories within a workspace directory.".to_string()
@@ -172,10 +172,9 @@ impl Tool for ListDirTool {
         let rel = args.path.as_deref().unwrap_or(".");
         let dir = resolve_scoped_path(&self.ctx.workspace_root, rel, true)?;
         if !dir.is_dir() {
-            return Err(WorkspaceToolError::InvalidPath(format!(
-                "'{}' is not a directory",
-                rel
-            )));
+            return Err(
+                WorkspaceToolError::InvalidPath(format!("'{}' is not a directory", rel)).into(),
+            );
         }
         let max_depth = args.max_depth.unwrap_or(2).clamp(1, 5);
         let workspace_root = std::fs::canonicalize(&self.ctx.workspace_root)
@@ -268,7 +267,7 @@ impl Tool for GrepTool {
     const NAME: &'static str = "grep";
     type Args = GrepArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Search UTF-8 files in the workspace for a text pattern and return matching file:line entries."
@@ -291,7 +290,8 @@ impl Tool for GrepTool {
         if args.pattern.is_empty() {
             return Err(WorkspaceToolError::InvalidPath(
                 "Grep pattern cannot be empty".to_string(),
-            ));
+            )
+            .into());
         }
         let target = resolve_scoped_path(
             &self.ctx.workspace_root,
@@ -420,7 +420,7 @@ impl Tool for WriteFileTool {
     const NAME: &'static str = "write_file";
     type Args = WriteFileArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Create or overwrite a file in the workspace (requires interactive approval).".to_string()
@@ -502,7 +502,7 @@ impl Tool for EditFileTool {
     const NAME: &'static str = "edit_file";
     type Args = EditFileArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Replace exact text in an existing workspace file (requires interactive approval)."
@@ -523,9 +523,9 @@ impl Tool for EditFileTool {
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         if args.old_text.is_empty() {
-            return Err(WorkspaceToolError::InvalidPath(
-                "old_text cannot be empty".to_string(),
-            ));
+            return Err(
+                WorkspaceToolError::InvalidPath("old_text cannot be empty".to_string()).into(),
+            );
         }
         let path = resolve_scoped_path(&self.ctx.workspace_root, &args.path, true)?;
         let original = tokio::fs::read_to_string(&path).await.map_err(|e| {
@@ -537,14 +537,16 @@ impl Tool for EditFileTool {
             return Err(WorkspaceToolError::Execution(format!(
                 "old_text not found in '{}'",
                 args.path
-            )));
+            ))
+            .into());
         }
         let replace_all = args.replace_all.unwrap_or(false);
         if !replace_all && count > 1 {
             return Err(WorkspaceToolError::Execution(format!(
                 "old_text matched {} times in '{}'; provide more context or set replace_all=true",
                 count, args.path
-            )));
+            ))
+            .into());
         }
 
         let details = format!(
@@ -618,7 +620,7 @@ impl Tool for WorkspaceOrganiseTool {
     const NAME: &'static str = "workspace_organise";
     type Args = WorkspaceOrganiseArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Reorganize files within the workspace by moving them to new paths (supports dry_run preview; requires interactive approval to apply)."
@@ -639,14 +641,15 @@ impl Tool for WorkspaceOrganiseTool {
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         if args.moves.is_empty() {
-            return Err(WorkspaceToolError::InvalidPath(
-                "moves list cannot be empty".to_string(),
-            ));
+            return Err(
+                WorkspaceToolError::InvalidPath("moves list cannot be empty".to_string()).into(),
+            );
         }
         if args.moves.len() > 50 {
             return Err(WorkspaceToolError::InvalidPath(
                 "At most 50 file moves per workspace_organise call".to_string(),
-            ));
+            )
+            .into());
         }
 
         let mut resolved = Vec::with_capacity(args.moves.len());
@@ -726,7 +729,7 @@ impl Tool for CopyFileTool {
     const NAME: &'static str = "copy_file";
     type Args = CopyFileArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Copy a file inside the workspace from `from` to `to` (creates parent dirs; requires interactive approval)."
@@ -751,7 +754,8 @@ impl Tool for CopyFileTool {
             return Err(WorkspaceToolError::InvalidPath(format!(
                 "Source '{}' is not a regular file",
                 args.from
-            )));
+            ))
+            .into());
         }
         let dst = resolve_scoped_path(&self.ctx.workspace_root, &args.to, false)?;
 
@@ -813,7 +817,7 @@ impl Tool for DeleteFileTool {
     const NAME: &'static str = "delete_file";
     type Args = DeleteFileArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Delete a file (or directory when recursive=true) inside the workspace (requires interactive approval)."
@@ -840,7 +844,8 @@ impl Tool for DeleteFileTool {
         if target == canonical_root {
             return Err(WorkspaceToolError::Denied(
                 "Refusing to delete the workspace root directory".to_string(),
-            ));
+            )
+            .into());
         }
 
         request_gated_approval(
@@ -989,7 +994,8 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, WorkspaceToolError::Denied(_)));
+        assert_eq!(err.kind(), rig_core::tool::ToolErrorKind::PermissionDenied);
+        assert!(err.model_feedback().is_some_and(|m| m.contains("denied")));
         assert!(!tmp.path().join("test.txt").exists());
 
         let approved_ctx = ToolExecutionContext::new(tmp.path(), 1, db)

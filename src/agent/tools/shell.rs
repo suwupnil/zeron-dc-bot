@@ -41,7 +41,7 @@ impl Tool for ShellExecTool {
     const NAME: &'static str = "shell_exec";
     type Args = ShellExecArgs;
     type Output = String;
-    type Error = WorkspaceToolError;
+    type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
         "Execute a shell command inside the workspace (requires interactive approval).".to_string()
@@ -66,60 +66,67 @@ impl Tool for ShellExecTool {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        let cmd_trimmed = args.command.trim();
-        if cmd_trimmed.is_empty() {
-            return Err(WorkspaceToolError::InvalidPath(
-                "Command cannot be empty".to_string(),
-            ));
+        let res: Result<Self::Output, WorkspaceToolError> = async {
+            let cmd_trimmed = args.command.trim();
+            if cmd_trimmed.is_empty() {
+                return Err(WorkspaceToolError::InvalidPath(
+                    "Command cannot be empty".to_string(),
+                ));
+            }
+
+            let cwd_rel = args.cwd.as_deref().unwrap_or(".");
+            let cwd = resolve_scoped_path(&self.ctx.workspace_root, cwd_rel, true)?;
+            if !cwd.is_dir() {
+                return Err(WorkspaceToolError::InvalidPath(format!(
+                    "cwd '{}' is not a directory",
+                    cwd_rel
+                )));
+            }
+
+            request_gated_approval(
+                &self.ctx,
+                Self::NAME,
+                &format!("Run `{cmd_trimmed}` in `{cwd_rel}`"),
+                Some(cmd_trimmed.to_string()),
+            )
+            .await?;
+
+            let timeout_secs = args
+                .timeout_secs
+                .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                .clamp(1, MAX_TIMEOUT_SECS);
+
+            let mut child = Command::new("sh");
+            child
+                .arg("-c")
+                .arg(cmd_trimmed)
+                .current_dir(&cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.output())
+                .await
+                .map_err(|_| {
+                    WorkspaceToolError::Execution(format!(
+                        "Command timed out after {}s",
+                        timeout_secs
+                    ))
+                })?
+                .map_err(|e| {
+                    WorkspaceToolError::Execution(format!("Failed to spawn shell command: {}", e))
+                })?;
+
+            let code = output.status.code().unwrap_or(-1);
+            let stdout = truncate_utf8(&String::from_utf8_lossy(&output.stdout), MAX_OUTPUT_BYTES);
+            let stderr = truncate_utf8(&String::from_utf8_lossy(&output.stderr), MAX_OUTPUT_BYTES);
+
+            Ok(format!(
+                "exit_code: {code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            ))
         }
-
-        let cwd_rel = args.cwd.as_deref().unwrap_or(".");
-        let cwd = resolve_scoped_path(&self.ctx.workspace_root, cwd_rel, true)?;
-        if !cwd.is_dir() {
-            return Err(WorkspaceToolError::InvalidPath(format!(
-                "cwd '{}' is not a directory",
-                cwd_rel
-            )));
-        }
-
-        request_gated_approval(
-            &self.ctx,
-            Self::NAME,
-            &format!("Run `{cmd_trimmed}` in `{cwd_rel}`"),
-            Some(cmd_trimmed.to_string()),
-        )
-        .await?;
-
-        let timeout_secs = args
-            .timeout_secs
-            .unwrap_or(DEFAULT_TIMEOUT_SECS)
-            .clamp(1, MAX_TIMEOUT_SECS);
-
-        let mut child = Command::new("sh");
-        child
-            .arg("-c")
-            .arg(cmd_trimmed)
-            .current_dir(&cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.output())
-            .await
-            .map_err(|_| {
-                WorkspaceToolError::Execution(format!("Command timed out after {}s", timeout_secs))
-            })?
-            .map_err(|e| {
-                WorkspaceToolError::Execution(format!("Failed to spawn shell command: {}", e))
-            })?;
-
-        let code = output.status.code().unwrap_or(-1);
-        let stdout = truncate_utf8(&String::from_utf8_lossy(&output.stdout), MAX_OUTPUT_BYTES);
-        let stderr = truncate_utf8(&String::from_utf8_lossy(&output.stderr), MAX_OUTPUT_BYTES);
-
-        Ok(format!(
-            "exit_code: {code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        ))
+        .await;
+        res.map_err(Into::into)
     }
 }
 
@@ -178,7 +185,8 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, WorkspaceToolError::Denied(_)));
+        assert_eq!(err.kind(), rig_core::tool::ToolErrorKind::PermissionDenied);
+        assert!(err.model_feedback().is_some());
 
         let approved = ToolExecutionContext::new(tmp.path(), 1, db)
             .with_approval_hook(Arc::new(MockHook(true)));
