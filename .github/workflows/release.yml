@@ -20,29 +20,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Select Build Targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        shell: bash
+        run: |
+          TARGET="${{ inputs.target || 'all' }}"
+          if [[ "$TARGET" == "aarch64-unknown-linux-gnu" ]]; then
+            echo 'matrix={"include":[{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-latest","use_cross":true}]}' >> "$GITHUB_OUTPUT"
+          elif [[ "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
+            echo 'matrix={"include":[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","use_cross":false}]}' >> "$GITHUB_OUTPUT"
+          elif [[ "$TARGET" == "linux" ]]; then
+            echo 'matrix={"include":[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","use_cross":false},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-latest","use_cross":true}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","use_cross":false},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-latest","use_cross":true},{"target":"x86_64-apple-darwin","os":"macos-latest","use_cross":false},{"target":"aarch64-apple-darwin","os":"macos-latest","use_cross":false},{"target":"x86_64-pc-windows-msvc","os":"windows-latest","use_cross":false}]}' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target || (inputs.target == 'linux' && matrix.os == 'ubuntu-latest') }}
+    needs: prepare
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            use_cross: false
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            use_cross: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            use_cross: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            use_cross: false
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            use_cross: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
