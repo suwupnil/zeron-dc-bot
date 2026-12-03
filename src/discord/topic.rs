@@ -256,7 +256,19 @@ pub async fn update_channel_topic(
 
     let effort_name = session.effort.as_deref().unwrap_or("default");
 
-    let topic_content = format!("{}.{}", model_name, effort_name);
+    let raw_topic = if session.origin == crate::state::SessionOrigin::Spawn
+        && !session.project_dir.trim().is_empty()
+    {
+        format!(
+            "{}.{} | {}",
+            model_name,
+            effort_name,
+            session.project_dir.trim()
+        )
+    } else {
+        format!("{}.{}", model_name, effort_name)
+    };
+    let topic_content: String = raw_topic.chars().take(1024).collect();
 
     info!(
         "Updating topic for channel {} (origin: {:?}): {}",

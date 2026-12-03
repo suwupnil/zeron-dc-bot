@@ -123,6 +123,13 @@ pub fn resolve_scoped_path(
         ));
     }
 
+    if !workspace_root.exists() {
+        return Err(WorkspaceToolError::InvalidPath(format!(
+            "Workspace directory '{}' does not exist on disk (it may have been deleted, moved, or renamed). Tell the user this exact missing path and ask them to run `/spawn <existing_directory>`.",
+            workspace_root.display()
+        )));
+    }
+
     let canonical_root = std::fs::canonicalize(workspace_root).map_err(|e| {
         WorkspaceToolError::InvalidPath(format!(
             "Workspace root '{}' is not accessible: {}",

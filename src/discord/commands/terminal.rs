@@ -471,11 +471,28 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         .find(|opt| opt.name == "command")
         .and_then(|opt| opt.value.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let effective_command = if initial_command.is_some() {
+        initial_command
+    } else if let Some(session) = state.get_session(command.channel_id.get()).await {
+        if !session.is_closed
+            && session.origin == crate::state::SessionOrigin::Spawn
+            && !session.project_dir.trim().is_empty()
+        {
+            let escaped = session.project_dir.trim().replace('\'', "'\\''");
+            Some(format!("cd '{}' && clear", escaped))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     info!(
         "User {} requested /terminal activity in channel {} (command={:?})",
-        command.user.name, command.channel_id, initial_command
+        command.user.name, command.channel_id, effective_command
     );
 
     // Notify worker of launch mode for this channel so the iframe routes to terminal
@@ -483,7 +500,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
         state,
         command.channel_id.get(),
         "terminal",
-        initial_command,
+        effective_command.as_deref(),
     )
     .await
     {
