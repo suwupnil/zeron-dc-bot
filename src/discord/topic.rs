@@ -19,22 +19,6 @@ pub const DEFAULT_SKILLS: &[&str] = &[
     "doc-gen",
 ];
 
-// Built-in MCP servers list
-pub const DEFAULT_MCP_SERVERS: &[&str] = &[
-    "sidnorez-engine",
-    "github",
-    "sqlite",
-    "postgres",
-    "filesystem",
-    "memory",
-    "puppeteer",
-    "brave-search",
-    "fetch",
-    "slack",
-    "docker",
-    "kubernetes",
-];
-
 /// Collect available skills and MCP servers from installed filesystem paths
 pub async fn get_available_skills_and_mcp(_state: &AppState) -> (Vec<String>, Vec<String>) {
     let mut skills_set = BTreeSet::new();
@@ -61,11 +45,8 @@ pub async fn get_available_skills_and_mcp(_state: &AppState) -> (Vec<String>, Ve
         scan_skills_recursive(Path::new(dir), &mut skills_set, 0, 3);
     }
 
-    // 3. Built-in standard MCP servers
+    // 3. Always include the embedded Discord Control MCP server
     mcp_set.insert("discord-control".to_string());
-    for m in DEFAULT_MCP_SERVERS {
-        mcp_set.insert(m.to_string());
-    }
 
     // 4. Discover MCP server configuration files (.mcp.json, mcp_config.json)
     discover_mcps_from_filesystem(&home, &mut mcp_set);
