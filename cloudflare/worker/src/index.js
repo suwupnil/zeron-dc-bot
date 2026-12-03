@@ -151,6 +151,45 @@ async function resolveDashboardOrigin(env) {
   );
 }
 
+function getCookieValue(request, name) {
+  const raw = request.headers.get("Cookie");
+  if (!raw) return null;
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    if (k === name) {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    }
+  }
+  return null;
+}
+
+// Query Sidnorez's live in-memory activity mode for zero-lag mode/port resolution (bypasses KV propagation delay)
+async function resolveLiveActivityMode(env, channelId) {
+  if (!channelId || !env.DASHBOARD_SECRET) return null;
+  const dashboardOrigin = await resolveDashboardOrigin(env);
+  if (!dashboardOrigin) return null;
+
+  try {
+    const endpoint = new URL("/__activity_mode", dashboardOrigin);
+    endpoint.searchParams.set("channel_id", channelId);
+    const resp = await fetch(endpoint.toString(), {
+      headers: { Authorization: `Bearer ${env.DASHBOARD_SECRET}` },
+      signal: AbortSignal.timeout(800),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (data && typeof data.mode === "string") {
+      return {
+        mode: data.mode,
+        port: data.port !== undefined && data.port !== null ? String(data.port) : null,
+      };
+    }
+  } catch (_) {}
+  return null;
+}
+
 async function handleBackendOriginUpdate(request, env, primaryKv, magpieFallbackKey) {
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
 
@@ -484,14 +523,41 @@ export default {
       queryMode !== "terminal" &&
       queryMode !== "magpie"
     ) {
-      if (cleanChannelId && modeKv) {
-        try {
-          channelMode = await modeKv.get(`channel_mode:${cleanChannelId}`);
-          if (channelMode === "preview" && !channelPreviewPort) {
-            channelPreviewPort = await modeKv.get(`channel_preview_port:${cleanChannelId}`);
+      if (cleanChannelId) {
+        const live = await resolveLiveActivityMode(env, cleanChannelId);
+        if (live) {
+          channelMode = live.mode;
+          if (live.mode === "preview" && !channelPreviewPort && live.port) {
+            channelPreviewPort = live.port;
           }
-        } catch (_) {
-          channelMode = null;
+        } else if (modeKv) {
+          try {
+            channelMode = await modeKv.get(`channel_mode:${cleanChannelId}`);
+            if (channelMode === "preview" && !channelPreviewPort) {
+              channelPreviewPort = await modeKv.get(`channel_preview_port:${cleanChannelId}`);
+            }
+          } catch (_) {
+            channelMode = null;
+          }
+        }
+      } else {
+        // Subresource requests inside the Discord Activity iframe often lack ?channel_id=...
+        // Fall back to the sticky per-iframe sidnorez_activity cookie set on the root HTML load.
+        const cookieVal = getCookieValue(request, "sidnorez_activity");
+        if (cookieVal) {
+          if (cookieVal.startsWith("preview:")) {
+            const portPart = cookieVal.slice("preview:".length).trim();
+            if (/^\d{4,5}$/.test(portPart)) {
+              channelMode = "preview";
+              if (!channelPreviewPort) channelPreviewPort = portPart;
+            }
+          } else if (
+            cookieVal === "dashboard" ||
+            cookieVal === "terminal" ||
+            cookieVal === "magpie"
+          ) {
+            channelMode = cookieVal;
+          }
         }
       }
     }
@@ -778,6 +844,21 @@ export default {
         forwardPath === "/dashboard/"
       ) {
         respHeaders.set("Cache-Control", "no-store");
+      }
+
+      // Pin subresource requests inside the iframe to the resolved Activity mode/port
+      if ((pathname === "/" || pathname === "") && !isWebSocket) {
+        const cookieMode = isPreview && channelPreviewPort
+          ? `preview:${channelPreviewPort}`
+          : isDashboard
+            ? "dashboard"
+            : isTerminal
+              ? "terminal"
+              : "magpie";
+        respHeaders.append(
+          "Set-Cookie",
+          `sidnorez_activity=${encodeURIComponent(cookieMode)}; Path=/; SameSite=None; Secure; HttpOnly`
+        );
       }
 
       return new Response(resp.body, {

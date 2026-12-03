@@ -2,7 +2,7 @@ use crate::error::BotResult;
 use rusqlite::Connection;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 fn current_timestamp() -> i64 {
     SystemTime::now()
@@ -49,8 +49,45 @@ pub fn run_migrations(conn: &mut Connection) -> BotResult<()> {
         tx.commit()?;
     }
 
+    if current_version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V2_MIGRATION_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![2i64, current_timestamp()],
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
+
+const V2_MIGRATION_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS channel_permissions (
+    channel_id      INTEGER PRIMARY KEY,
+    mode            TEXT NOT NULL DEFAULT 'ask',
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_automations (
+    id                  TEXT PRIMARY KEY,
+    guild_id            INTEGER,
+    channel_id          INTEGER NOT NULL,
+    creator_user_id     INTEGER NOT NULL,
+    title               TEXT NOT NULL,
+    description         TEXT NOT NULL,
+    action_prompt       TEXT NOT NULL,
+    schedule_kind       TEXT NOT NULL DEFAULT 'once',
+    interval_secs       INTEGER,
+    next_run_at_secs    INTEGER NOT NULL,
+    discord_event_id    INTEGER,
+    status              TEXT NOT NULL DEFAULT 'active',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_automations(status, next_run_at_secs);
+CREATE INDEX IF NOT EXISTS idx_scheduled_event ON scheduled_automations(discord_event_id);
+"#;
 
 const V1_MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -186,4 +223,29 @@ CREATE TABLE IF NOT EXISTS guild_info (
     description     TEXT,
     updated_at      INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS channel_permissions (
+    channel_id      INTEGER PRIMARY KEY,
+    mode            TEXT NOT NULL DEFAULT 'ask',
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_automations (
+    id                  TEXT PRIMARY KEY,
+    guild_id            INTEGER,
+    channel_id          INTEGER NOT NULL,
+    creator_user_id     INTEGER NOT NULL,
+    title               TEXT NOT NULL,
+    description         TEXT NOT NULL,
+    action_prompt       TEXT NOT NULL,
+    schedule_kind       TEXT NOT NULL DEFAULT 'once',
+    interval_secs       INTEGER,
+    next_run_at_secs    INTEGER NOT NULL,
+    discord_event_id    INTEGER,
+    status              TEXT NOT NULL DEFAULT 'active',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_automations(status, next_run_at_secs);
+CREATE INDEX IF NOT EXISTS idx_scheduled_event ON scheduled_automations(discord_event_id);
 "#;

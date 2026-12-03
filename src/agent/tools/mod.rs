@@ -45,6 +45,7 @@ pub struct ToolExecutionContext {
     pub approval_timeout: Duration,
     pub approval_hook: Option<Arc<dyn ApprovalHook>>,
     pub dashboard_events: Option<broadcast::Sender<DashboardEvent>>,
+    pub decision: Option<crate::decision::DecisionClient>,
 }
 
 impl ToolExecutionContext {
@@ -59,7 +60,13 @@ impl ToolExecutionContext {
             approval_timeout: Duration::from_secs(300),
             approval_hook: None,
             dashboard_events: None,
+            decision: None,
         }
+    }
+
+    pub fn with_decision(mut self, decision: crate::decision::DecisionClient) -> Self {
+        self.decision = Some(decision);
+        self
     }
 
     pub fn with_bridge(mut self, bridge: InteractionBridge) -> Self {
@@ -244,6 +251,39 @@ pub async fn request_gated_approval(
                 "Approval for '{tool_name}' timed out"
             ))),
         };
+    }
+
+    match ctx.db.get_channel_permission_mode(ctx.channel_id).await {
+        crate::db::PermissionMode::Yolo => {
+            tracing::info!(
+                "[permissions=yolo] Auto-allowing workspace tool '{}' in channel {}",
+                tool_name,
+                ctx.channel_id
+            );
+            return Ok(());
+        }
+        crate::db::PermissionMode::AutoAllow => {
+            let safe = if let Some(ref decision) = ctx.decision {
+                decision
+                    .evaluate_tool_permission(tool_name, summary, details.as_deref())
+                    .await
+            } else {
+                crate::decision::evaluate_tool_permission_heuristic(
+                    tool_name,
+                    summary,
+                    details.as_deref(),
+                )
+            };
+            if safe {
+                tracing::info!(
+                    "[permissions=auto_allow] Decision model auto-allowed '{}' in channel {}",
+                    tool_name,
+                    ctx.channel_id
+                );
+                return Ok(());
+            }
+        }
+        crate::db::PermissionMode::Ask => {}
     }
 
     let bridge = ctx.bridge.as_ref().ok_or_else(|| {

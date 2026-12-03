@@ -3,6 +3,8 @@ use tracing::{debug, info, warn};
 
 const DECISION_INSTRUCTIONS: &str = "You are deciding whether an AI bot in this Discord channel should respond to the latest message. The bot participates in conversations naturally and helpfully, in normal everyday chats, discussions, casual talk, or when someone asks a question or brings up a topic suitable for the bot to chime in. Answer YES if the message is directed to the bot, asks a question, seeks thoughts/opinions, continues an active conversation with the bot, or invites helpful/friendly AI participation. Answer NO only if people are clearly having an exclusive private/personal conversation with each other where an AI response would be intrusive or unwanted.";
 
+const TOOL_PERMISSION_INSTRUCTIONS: &str = "You are deciding whether a workspace AI coding/Discord agent tool call is safe to auto-execute without asking the user for manual approval. Answer YES if it is a routine, reversible, or local workspace operation (writing/editing/copying/deleting project files, running tests/builds/git/ls/python/node/curl localhost, reading, or updating a member nickname). Answer NO if it could be destructive or risky outside the workspace (e.g., rm -rf /, wiping system directories, sudo, chmod 777 /, piping curl to sh, exfiltrating .env/keys/tokens, force-pushing, or modifying production system state).";
+
 /// Generic aliases matched against message text (exact word) and author names (substring).
 const GENERIC_BOT_NAMES: [&str; 4] = ["sidnorez", "jaadu", "bot", "assistant"];
 
@@ -230,6 +232,66 @@ impl DecisionClient {
         Ok(upper.starts_with("YES"))
     }
 
+    /// Evaluate whether a non-critical tool call is safe to auto-approve (`auto_allow` mode).
+    pub async fn evaluate_tool_permission(
+        &self,
+        tool_name: &str,
+        summary: &str,
+        details: Option<&str>,
+    ) -> bool {
+        if self.is_configured() && self.model.contains("clef") {
+            let url = if let Some(ref ep) = self.endpoint {
+                ep.clone()
+            } else {
+                let acct = self.account_id.as_deref().unwrap_or_default();
+                format!(
+                    "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{}",
+                    acct, self.model
+                )
+            };
+            let state = format!(
+                "Tool: {}\nSummary: {}\nDetails: {}",
+                tool_name,
+                summary,
+                details.unwrap_or("(none)")
+            );
+            let body = serde_json::json!({
+                "state": state,
+                "questions": {
+                    "allow_auto": {
+                        "type": "noul",
+                        "instructions": TOOL_PERMISSION_INSTRUCTIONS
+                    }
+                }
+            });
+            let mut req = self.http.post(&url).json(&body);
+            if let Some(ref token) = self.api_token {
+                req = req.bearer_auth(token);
+            }
+            if let Ok(resp) = req.timeout(std::time::Duration::from_secs(4)).send().await {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(ans) = json.pointer("/result/answers/allow_auto") {
+                            if let Some(noul) = ans.get("noul").and_then(|p| p.as_f64()) {
+                                info!(
+                                    "Clef auto_allow decision for '{}': {} (noul={:.2})",
+                                    tool_name,
+                                    noul >= 0.5,
+                                    noul
+                                );
+                                return noul >= 0.5;
+                            }
+                            if let Some(choice) = ans.get("choice").and_then(|c| c.as_str()) {
+                                return choice.eq_ignore_ascii_case("yes");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        evaluate_tool_permission_heuristic(tool_name, summary, details)
+    }
+
     /// Evaluate using standard instruct / chat completion format (e.g. Llama-3.1, Gemma).
     pub async fn evaluate_with_instruct(
         &self,
@@ -442,6 +504,49 @@ impl DecisionClient {
         // Otherwise, assume multi-user casual conversation where the bot should remain silent
         false
     }
+}
+
+/// Safe fallback heuristic for `auto_allow` permission mode when Cloudflare AI is unavailable.
+pub fn evaluate_tool_permission_heuristic(
+    tool_name: &str,
+    summary: &str,
+    details: Option<&str>,
+) -> bool {
+    let combined =
+        format!("{} {} {}", tool_name, summary, details.unwrap_or_default()).to_ascii_lowercase();
+
+    let risky_patterns = [
+        "rm -rf /",
+        "rm -rf ~",
+        "rm -fr /",
+        "sudo ",
+        "mkfs",
+        "dd if=",
+        ":(){ :|:& };:",
+        "chmod 777 /",
+        "chown -r /",
+        "| sh",
+        "| bash",
+        "git push --force",
+        "git reset --hard",
+        "drop table",
+        "truncate ",
+        "shutdown",
+        "reboot",
+    ];
+    if risky_patterns.iter().any(|p| combined.contains(p)) {
+        return false;
+    }
+
+    matches!(
+        tool_name,
+        "write_file"
+            | "edit_file"
+            | "copy_file"
+            | "delete_file"
+            | "shell_exec"
+            | "discord_update_member_nickname"
+    )
 }
 
 #[cfg(test)]

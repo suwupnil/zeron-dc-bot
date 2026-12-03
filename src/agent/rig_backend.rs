@@ -160,10 +160,15 @@ impl HttpClientExt for MagpieHttpTransport {
             if let Some(h) = builder.headers_mut() {
                 *h = headers;
             }
-            let stream: BoxedStream = Box::pin(
-                resp.bytes_stream()
-                    .map(|chunk| chunk.map_err(RigHttpError::transient)),
-            );
+            let stream: BoxedStream = Box::pin(resp.bytes_stream().map(|chunk| {
+                chunk.map_err(|e| {
+                    tracing::warn!(
+                        "Magpie stream decode/body error (likely upstream provider reset or malformed chunk): {}",
+                        e
+                    );
+                    RigHttpError::transient(e)
+                })
+            }));
             builder.body(stream).map_err(RigHttpError::Protocol)
         }
     }
@@ -199,6 +204,7 @@ pub struct RigNativeBackend {
     approval_timeout: Duration,
     approval_hook: Option<Arc<dyn ApprovalHook>>,
     dashboard_events: Option<broadcast::Sender<DashboardEvent>>,
+    decision: Option<crate::decision::DecisionClient>,
     mcp_endpoints: Vec<McpEndpointConfig>,
     active_cancellations: Arc<Mutex<HashMap<u64, CancellationToken>>>,
 }
@@ -214,6 +220,7 @@ impl RigNativeBackend {
             approval_timeout: Duration::from_secs(300),
             approval_hook: None,
             dashboard_events: None,
+            decision: None,
             mcp_endpoints: Vec::new(),
             active_cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -248,6 +255,11 @@ impl RigNativeBackend {
 
     pub fn with_dashboard_events(mut self, tx: broadcast::Sender<DashboardEvent>) -> Self {
         self.dashboard_events = Some(tx);
+        self
+    }
+
+    pub fn with_decision(mut self, decision: crate::decision::DecisionClient) -> Self {
+        self.decision = Some(decision);
         self
     }
 
@@ -358,11 +370,11 @@ impl RigNativeBackend {
                  {}\n\
                  Guidelines:\n\
                  - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
-                 - write_file, edit_file, copy_file, delete_file, workspace_organise, and shell_exec require interactive user approval; keep arguments accurate and concise.\n\
-                 - NEVER simulate, fabricate, or pretend to execute file edits or shell commands in plain text. Always invoke the actual tools.\n\
-                 - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) to recall or store cross-agent persistent memory.\n\
-                 - Use skill_read when you need the full SKILL.md instructions for an available skill.\n\
-                 - Behave naturally like a helpful human teammate on Discord: match the casual tone of chat, use Discord tools when asked to interact with channels/DMs/files/previews, and format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value).",
+                 - write_file, edit_file, copy_file, delete_file, workspace_organise, and shell_exec respect the channel's `/permissions` mode (ask, auto_allow, or yolo); keep arguments accurate and concise.\n\
+                 - NEVER simulate, fabricate, or pretend to execute file edits, web searches, or Discord actions in plain text. Always invoke the actual tools.\n\
+                 - NEVER output internal thinking/scratchpad lines prefixed with `-#` in your visible reply.\n\
+                 - When tagging/pinging any Discord user, write `<@USER_ID>` (look up unknown names with `discord_find_user`).\n\
+                 - Format tabular data as clean Discord bullet cards (e.g. `> **Item**\\n> • Key: Value`).",
                 workspace_root.display(),
                 session.chat_id,
                 discord_context
@@ -373,20 +385,36 @@ impl RigNativeBackend {
                  Session ID: {}\n\
                  {}\n\
                  Guidelines:\n\
-                 - Respond naturally and concisely.\n\
-                 - Use memory_search, memory_save, memory_forget, and memory_context (via Magpie Memory MCP) when asked to recall or store persistent memory.\n\
-                 - Use skill_read when you need instructions for an available skill.\n\
-                 - Discord does not render markdown pipe tables (| col | col |). Never output raw markdown tables or code-block tables; format tabular data as clean bullet cards (e.g. > **Item** \n > • Key: Value).",
+                 - Respond naturally and concisely like a real Discord teammate.\n\
+                 - NEVER simulate, fabricate, or pretend to run web searches or Discord actions in plain text. Always invoke the actual tools.\n\
+                 - NEVER output internal thinking/scratchpad lines prefixed with `-#` in your visible reply.\n\
+                 - When tagging/pinging any Discord user, write `<@USER_ID>` (look up unknown names with `discord_find_user`).\n\
+                 - Discord does not render markdown pipe tables (`| col | col |`). Format tabular data as clean bullet cards (e.g. `> **Item**\\n> • Key: Value`).",
                 session.chat_id, discord_context
             )
         };
         let mut sections = vec![base_prompt];
 
+        sections.push(
+            "## Connected MCP Tools You Always Have Access To\n\
+             You MUST remember you already have these live MCP servers loaded unless a tool call itself errors:\n\
+             - **magpie-web-search**: `web_search` (live internet/GitHub lookup), `web_fetch` (read any web page by URL).\n\
+             - **magpie-image**: `generate_image`, `generate_video`, `generation_result`.\n\
+             - **magpie-memory**: `memory_search`, `memory_save`, `memory_forget`, `memory_context` (cross-agent persistent memory).\n\
+             - **sidnorez-discord-control**:\n\
+               • Self-identity: `discord_update_bot_profile` (change YOUR avatar/PFP from a local path or URL and/or global username), `discord_update_bot_nickname` (change YOUR nickname in a guild).\n\
+               • Member & channel lookup: `discord_find_user` (fuzzy search members by name/nick), `discord_update_member_nickname` (change another member's nickname), `discord_list_members`, `discord_get_server_overview`, `discord_get_channel_info`, `discord_list_channels`, `discord_list_threads`.\n\
+               • Messaging & DMs: `discord_send_message` (supports `<20MB` attachments & replies), `discord_send_file`, `discord_send_dm`, `discord_read_channel_messages`, `discord_read_dm_messages`, `discord_list_dm_contacts`, reactions, pins, edit/delete.\n\
+               • Apps & Automations: `discord_open_localhost_preview` (open a VM localhost port in Discord Activity), `discord_create_automation`, `discord_list_automations`, `discord_cancel_automation`, `discord_create_scheduled_event`, `discord_list_scheduled_events`, `skills_list`, `skill_load`."
+                .to_string(),
+        );
+
         // Multi-user Discord environment & participant roster
         let mut discord_env = String::from(
-            "## Discord Environment & Participants\n\
-             You are participating in a multi-user Discord group chat. Multiple users can speak in the same channel.\n\
-             Each message includes the sender's display name, `@username`, and fixed Discord `user_id`. Track speakers by their `user_id` even if they change nicknames or usernames.",
+            "## Discord Environment, Bot Identity & Participants\n\
+             You are participating in a multi-user Discord chat. Multiple people can speak in the same channel.\n\
+             **CRITICAL IDENTITY RULE:** Each inbound message starts with the HUMAN speaker's identity: `Display Name (@username, id: user_id)`. \
+             Any entry tagged `[Bot]` in the member roster below is **YOU (the bot)** — if you have a server nickname (e.g. from `discord_update_bot_nickname`), that nickname is **YOUR** bot nickname, NEVER the human user's nickname!",
         );
         if let Some(gid) = session.guild_id {
             if let Ok(Some(ginfo)) = self.db.get_guild_info(gid).await {
@@ -650,6 +678,9 @@ impl AgentBackend for RigNativeBackend {
         if let Some(ref tx) = self.dashboard_events {
             tool_ctx = tool_ctx.with_dashboard_events(tx.clone());
         }
+        if let Some(ref decision) = self.decision {
+            tool_ctx = tool_ctx.with_decision(decision.clone());
+        }
 
         let mut builder = AgentBuilder::new(model)
             .name("sidnorez-agent")
@@ -677,100 +708,122 @@ impl AgentBackend for RigNativeBackend {
         }
 
         let agent = builder.build();
-        let mut stream: Pin<Box<_>> = agent.prompt(prompt).history(history).stream();
-
         let mut reply_buf = String::new();
         let mut reasoning_buf = String::new();
         let mut tool_calls: Vec<RecordedToolCall> = Vec::new();
         let mut pending_args: HashMap<String, String> = HashMap::new();
 
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    let _ = event_tx.send(AgentEvent::StatusNote("Interrupted".to_string())).await;
-                    return Err(BotError::Rig("Turn interrupted by user".to_string()));
-                }
-                maybe_item = stream.next() => {
-                    let Some(item_res) = maybe_item else {
-                        break;
-                    };
-                    let item = item_res.map_err(|e| BotError::Rig(format!("Rig agent error: {}", e)))?;
-                    match item {
-                        MultiTurnStreamItem::StreamAssistantItem(Item::Event(ev)) => match ev {
-                            StreamEvent::Text { text, .. } => {
-                                if !text.is_empty() {
-                                    reply_buf.push_str(&text);
-                                    let _ = event_tx.send(AgentEvent::TextDelta(text)).await;
+        'attempt: for attempt in 0..2 {
+            let mut stream: Pin<Box<_>> = agent.prompt(prompt).history(history.clone()).stream();
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        let _ = event_tx.send(AgentEvent::StatusNote("Interrupted".to_string())).await;
+                        return Err(BotError::Rig("Turn interrupted by user".to_string()));
+                    }
+                    maybe_item = stream.next() => {
+                        let Some(item_res) = maybe_item else {
+                            break 'attempt;
+                        };
+                        let item = match item_res {
+                            Ok(i) => i,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let transient_decode = attempt == 0
+                                    && reply_buf.is_empty()
+                                    && tool_calls.is_empty()
+                                    && (msg.contains("error decoding response body")
+                                        || msg.contains("error reading a body from connection"));
+                                if transient_decode {
+                                    warn!(
+                                        "Transient upstream decode error on attempt 1 ({}); retrying once in 600ms",
+                                        msg
+                                    );
+                                    reasoning_buf.clear();
+                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                    continue 'attempt;
                                 }
+                                return Err(BotError::Rig(format!("Rig agent error: {}", msg)));
                             }
-                            StreamEvent::Reasoning { text, .. } => {
-                                if !text.is_empty() {
-                                    reasoning_buf.push_str(&text);
-                                    let _ = event_tx.send(AgentEvent::ReasoningDelta(text)).await;
+                        };
+                        match item {
+                            MultiTurnStreamItem::StreamAssistantItem(Item::Event(ev)) => match ev {
+                                StreamEvent::Text { text, .. } => {
+                                    if !text.is_empty() {
+                                        reply_buf.push_str(&text);
+                                        let _ = event_tx.send(AgentEvent::TextDelta(text)).await;
+                                    }
                                 }
+                                StreamEvent::Reasoning { text, .. } => {
+                                    if !text.is_empty() {
+                                        reasoning_buf.push_str(&text);
+                                        let _ = event_tx.send(AgentEvent::ReasoningDelta(text)).await;
+                                    }
+                                }
+                                StreamEvent::End {
+                                    content: AssistantContent::Text(t),
+                                    ..
+                                } if reply_buf.is_empty() && !t.text.is_empty() => {
+                                    reply_buf.push_str(&t.text);
+                                    let _ = event_tx.send(AgentEvent::TextDelta(t.text)).await;
+                                }
+                                _ => {}
+                            },
+                            MultiTurnStreamItem::ToolExecutionStarted { tool_call } => {
+                                let call_id = tool_call.id.to_string();
+                                let name = tool_call.function.name.to_string();
+                                let args_preview: String = serde_json::to_string(&tool_call.function.arguments)
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(200)
+                                    .collect();
+                                pending_args.insert(call_id.clone(), args_preview.clone());
+                                let _ = event_tx
+                                    .send(AgentEvent::ToolCallStarted {
+                                        call_id,
+                                        name,
+                                        args_preview,
+                                    })
+                                    .await;
                             }
-                            StreamEvent::End {
-                                content: AssistantContent::Text(t),
-                                ..
-                            } if reply_buf.is_empty() && !t.text.is_empty() => {
-                                reply_buf.push_str(&t.text);
-                                let _ = event_tx.send(AgentEvent::TextDelta(t.text)).await;
+                            MultiTurnStreamItem::ToolResult { tool_result } => {
+                                if !reasoning_buf.is_empty() && !reasoning_buf.ends_with('\n') {
+                                    reasoning_buf.push_str("\n\n");
+                                }
+                                if !reply_buf.is_empty() && !reply_buf.ends_with('\n') {
+                                    reply_buf.push_str("\n\n");
+                                }
+                                let call_id = tool_result.call.to_string();
+                                let name = tool_result.name.to_string();
+                                let ok = !tool_result.is_error;
+                                let summary = summarize_tool_result(&tool_result.content);
+                                let args_preview = pending_args.remove(&call_id).unwrap_or_default();
+                                tool_calls.push(RecordedToolCall {
+                                    call_id: call_id.clone(),
+                                    name: name.clone(),
+                                    args_preview,
+                                    ok,
+                                    summary: summary.clone(),
+                                });
+                                let _ = event_tx
+                                    .send(AgentEvent::ToolCallFinished {
+                                        call_id,
+                                        name,
+                                        ok,
+                                        summary,
+                                    })
+                                    .await;
+                            }
+                            MultiTurnStreamItem::FinalResponse(resp) => {
+                                if reply_buf.is_empty() {
+                                    reply_buf = resp.output();
+                                }
+                                break 'attempt;
                             }
                             _ => {}
-                        },
-                        MultiTurnStreamItem::ToolExecutionStarted { tool_call } => {
-                            let call_id = tool_call.id.to_string();
-                            let name = tool_call.function.name.to_string();
-                            let args_preview: String = serde_json::to_string(&tool_call.function.arguments)
-                                .unwrap_or_default()
-                                .chars()
-                                .take(200)
-                                .collect();
-                            pending_args.insert(call_id.clone(), args_preview.clone());
-                            let _ = event_tx
-                                .send(AgentEvent::ToolCallStarted {
-                                    call_id,
-                                    name,
-                                    args_preview,
-                                })
-                                .await;
                         }
-                        MultiTurnStreamItem::ToolResult { tool_result } => {
-                            if !reasoning_buf.is_empty() && !reasoning_buf.ends_with('\n') {
-                                reasoning_buf.push_str("\n\n");
-                            }
-                            if !reply_buf.is_empty() && !reply_buf.ends_with('\n') {
-                                reply_buf.push_str("\n\n");
-                            }
-                            let call_id = tool_result.call.to_string();
-                            let name = tool_result.name.to_string();
-                            let ok = !tool_result.is_error;
-                            let summary = summarize_tool_result(&tool_result.content);
-                            let args_preview = pending_args.remove(&call_id).unwrap_or_default();
-                            tool_calls.push(RecordedToolCall {
-                                call_id: call_id.clone(),
-                                name: name.clone(),
-                                args_preview,
-                                ok,
-                                summary: summary.clone(),
-                            });
-                            let _ = event_tx
-                                .send(AgentEvent::ToolCallFinished {
-                                    call_id,
-                                    name,
-                                    ok,
-                                    summary,
-                                })
-                                .await;
-                        }
-                        MultiTurnStreamItem::FinalResponse(resp) => {
-                            if reply_buf.is_empty() {
-                                reply_buf = resp.output();
-                            }
-                            break;
-                        }
-                        _ => {}
                     }
                 }
             }

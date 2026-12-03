@@ -7,6 +7,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Target triple to build (e.g. 'aarch64-unknown-linux-gnu', 'linux', or 'all')"
+        required: false
+        default: "all"
 
 permissions:
   contents: write
@@ -16,6 +21,7 @@ env:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target || (inputs.target == 'linux' && matrix.os == 'ubuntu-latest') }}
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -104,6 +110,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' }}
     name: Publish Release
     needs: build
     runs-on: ubuntu-latest

@@ -9,9 +9,9 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler
 use serde_json::{json, Value};
 use serenity::all::{
     AutoArchiveDuration, ChannelId, ChannelType, CreateAttachment, CreateChannel, CreateMessage,
-    CreateScheduledEvent, CreateThread, EditChannel, EditMessage, EditProfile, EditRole, ForumTag,
-    GetMessages, GuildId, Http, MessageId, MessageReference, Permissions, ReactionType, RoleId,
-    ScheduledEventType, Timestamp, UserId,
+    CreateScheduledEvent, CreateThread, EditChannel, EditMember, EditMessage, EditProfile,
+    EditRole, ForumTag, GetMessages, GuildId, Http, MessageId, MessageReference, Permissions,
+    ReactionType, RoleId, ScheduledEventType, Timestamp, UserId,
 };
 use tracing::warn;
 
@@ -1727,6 +1727,137 @@ impl DiscordControlServer {
     }
 
     #[tool(
+        description = "Change another server member's guild nickname (requires Manage Nicknames permission; cannot rename the server owner due to Discord hierarchy)."
+    )]
+    async fn discord_update_member_nickname(
+        &self,
+        Parameters(params): Parameters<UpdateMemberNicknameParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let nick = params
+            .nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(n) = nick {
+            if n.chars().count() > 32 {
+                return Self::err_text("Discord nicknames must be 32 characters or fewer.");
+            }
+        }
+
+        let builder = EditMember::new().nickname(nick.unwrap_or(""));
+        if let Err(e) = GuildId::new(params.guild_id)
+            .edit_member(&self.http, UserId::new(params.user_id), builder)
+            .await
+        {
+            return Self::err_text(format!(
+                "Failed to update nickname for user {}: {}. (Note: Discord prevents bots from editing the server owner's nickname or members with a higher role.)",
+                params.user_id, e
+            ));
+        }
+
+        Self::ok_json(json!({
+            "guild_id": params.guild_id.to_string(),
+            "user_id": params.user_id.to_string(),
+            "mention": format!("<@{}>", params.user_id),
+            "nickname": nick,
+            "updated": true,
+        }))
+    }
+
+    #[tool(
+        description = "Fuzzy-search server members by username, global display name, or server nickname. Returns matching users with their numeric user_id and `<@user_id>` mention string for @tagging."
+    )]
+    async fn discord_find_user(
+        &self,
+        Parameters(params): Parameters<FindUserParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let query = params.query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return Self::err_text("Provide a non-empty search query.");
+        }
+        let limit = params.limit.unwrap_or(5).clamp(1, 25) as usize;
+        let gid = GuildId::new(params.guild_id);
+
+        #[derive(Clone)]
+        struct Candidate {
+            user_id: u64,
+            username: String,
+            display_name: Option<String>,
+            nickname: Option<String>,
+            is_bot: bool,
+        }
+
+        let mut map = std::collections::HashMap::<u64, Candidate>::new();
+        if let Ok(rest_members) = gid.members(&self.http, Some(200), None).await {
+            for m in rest_members {
+                map.insert(
+                    m.user.id.get(),
+                    Candidate {
+                        user_id: m.user.id.get(),
+                        username: m.user.name,
+                        display_name: m.user.global_name,
+                        nickname: m.nick,
+                        is_bot: m.user.bot,
+                    },
+                );
+            }
+        }
+        if let Ok(db_members) = self.db.list_guild_members(params.guild_id).await {
+            for m in db_members {
+                map.entry(m.user_id).or_insert(Candidate {
+                    user_id: m.user_id,
+                    username: m.username,
+                    display_name: m.global_name,
+                    nickname: m.nickname,
+                    is_bot: m.is_bot,
+                });
+            }
+        }
+
+        let mut scored: Vec<(u32, Candidate)> = map
+            .into_values()
+            .filter_map(|c| {
+                let mut best = fuzzy_match_score(&query, &c.username);
+                if let Some(dn) = &c.display_name {
+                    best = best.max(fuzzy_match_score(&query, dn));
+                }
+                if let Some(nn) = &c.nickname {
+                    best = best.max(fuzzy_match_score(&query, nn));
+                }
+                if best > 0 {
+                    Some((best, c))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.username.cmp(&b.1.username)));
+        scored.truncate(limit);
+
+        let matches: Vec<Value> = scored
+            .into_iter()
+            .map(|(score, c)| {
+                json!({
+                    "user_id": c.user_id.to_string(),
+                    "mention": format!("<@{}>", c.user_id),
+                    "username": c.username,
+                    "display_name": c.display_name,
+                    "nickname": c.nickname,
+                    "is_bot": c.is_bot,
+                    "score": score,
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "query": params.query,
+            "count": matches.len(),
+            "matches": matches,
+        }))
+    }
+
+    #[tool(
         description = "[GATED] Change the bot's global Discord username and/or avatar (PFP) from a local image file or http(s) URL."
     )]
     async fn discord_update_bot_profile(
@@ -1862,6 +1993,133 @@ impl DiscordControlServer {
             "status": "preview_ready",
         }))
     }
+
+    #[tool(
+        description = "Schedule an automated task or reminder from natural language and sync it to a Discord Guild Scheduled Event (location = channel link). Can be cancelled by users directly in Discord Events."
+    )]
+    async fn discord_create_automation(
+        &self,
+        Parameters(params): Parameters<CreateAutomationParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let (next_run_secs, kind, interval_secs) =
+            crate::discord::commands::schedule::parse_schedule_spec(
+                &params.time,
+                params.frequency.as_deref(),
+                now,
+            )
+            .map_err(|e| McpError::invalid_params(e, None))?;
+
+        let creator = params.creator_user_id.unwrap_or(0);
+        let title = if params.title.trim().is_empty() {
+            crate::discord::commands::schedule::auto_title_from_action(&params.action_prompt)
+        } else {
+            params.title.trim().to_string()
+        };
+        let description = format!(
+            "Scheduled via chat.\nInstructions: {}",
+            params.action_prompt.trim()
+        );
+
+        let (rec, warn_opt) = crate::discord::commands::schedule::create_linked_automation(
+            &self.http,
+            &self.db,
+            crate::discord::commands::schedule::CreateLinkedAutomationRequest {
+                guild_id: params.guild_id,
+                channel_id: params.channel_id,
+                creator_user_id: creator,
+                title,
+                description,
+                action_prompt: params.action_prompt,
+                schedule_kind: kind,
+                interval_secs,
+                next_run_at_secs: next_run_secs,
+            },
+        )
+        .await
+        .map_err(|e| McpError::internal_error(e, None))?;
+
+        Self::ok_json(json!({
+            "automation_id": rec.id,
+            "title": rec.title,
+            "channel_id": rec.channel_id.to_string(),
+            "guild_id": rec.guild_id.map(|g| g.to_string()),
+            "discord_event_id": rec.discord_event_id.map(|e| e.to_string()),
+            "next_run_at_secs": rec.next_run_at_secs,
+            "schedule_kind": rec.schedule_kind,
+            "interval_secs": rec.interval_secs,
+            "warning": warn_opt,
+        }))
+    }
+
+    #[tool(description = "List active scheduled automations (optionally filtered to a channel).")]
+    async fn discord_list_automations(
+        &self,
+        Parameters(params): Parameters<ListAutomationsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let list = self
+            .db
+            .list_scheduled_automations(params.channel_id, false)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Database error: {e}"), None))?;
+
+        let items: Vec<Value> = list
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "automation_id": r.id,
+                    "title": r.title,
+                    "channel_id": r.channel_id.to_string(),
+                    "discord_event_id": r.discord_event_id.map(|e| e.to_string()),
+                    "next_run_at_secs": r.next_run_at_secs,
+                    "schedule_kind": r.schedule_kind,
+                    "interval_secs": r.interval_secs,
+                    "action_prompt": r.action_prompt,
+                })
+            })
+            .collect();
+
+        Self::ok_json(json!({
+            "count": items.len(),
+            "automations": items,
+        }))
+    }
+
+    #[tool(
+        description = "Cancel a scheduled automation by ID and delete its linked Discord Scheduled Event."
+    )]
+    async fn discord_cancel_automation(
+        &self,
+        Parameters(params): Parameters<CancelAutomationParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let cancelled = self
+            .db
+            .cancel_automation_by_id(&params.automation_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Database error: {e}"), None))?;
+
+        let Some(rec) = cancelled else {
+            return Self::err_text(format!(
+                "No active automation found with id '{}'.",
+                params.automation_id
+            ));
+        };
+
+        if let (Some(gid), Some(ev_id)) = (rec.guild_id, rec.discord_event_id) {
+            let _ = GuildId::new(gid)
+                .delete_scheduled_event(&self.http, ev_id)
+                .await;
+        }
+
+        Self::ok_json(json!({
+            "cancelled": true,
+            "automation_id": rec.id,
+            "title": rec.title,
+        }))
+    }
 }
 
 async fn load_single_attachment(
@@ -1909,6 +2167,55 @@ async fn load_attachments_under_20mb(paths: &[String]) -> Result<Vec<CreateAttac
         out.push(load_single_attachment(raw, MAX_DISCORD_ATTACHMENT_BYTES).await?);
     }
     Ok(out)
+}
+
+/// Case-insensitive fuzzy match score (0 = no match, 100 = exact match).
+fn fuzzy_match_score(query_lower: &str, candidate: &str) -> u32 {
+    let cand_lower = candidate.trim().to_ascii_lowercase();
+    if cand_lower.is_empty() || query_lower.is_empty() {
+        return 0;
+    }
+    if cand_lower == query_lower {
+        return 100;
+    }
+    if cand_lower.starts_with(query_lower) {
+        return 90;
+    }
+    if cand_lower.contains(query_lower) {
+        return 75;
+    }
+    // Check ordered character subsequence match (e.g. "swpnl" -> "swapnil")
+    let mut qi = query_lower.chars().peekable();
+    for ch in cand_lower.chars() {
+        if qi.peek() == Some(&ch) {
+            qi.next();
+        }
+    }
+    if qi.peek().is_none() {
+        return 55;
+    }
+    // Fallback: small edit distance for typos (<= 2 edits for >= 4 char queries)
+    let dist = levenshtein_ascii(query_lower, &cand_lower);
+    let max_len = query_lower.len().max(cand_lower.len());
+    if dist <= 2 && max_len >= 4 {
+        return 45u32.saturating_sub(dist as u32 * 10);
+    }
+    0
+}
+
+fn levenshtein_ascii(a: &str, b: &str) -> usize {
+    let b_bytes = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=b_bytes.len()).collect();
+    let mut curr = vec![0; b_bytes.len() + 1];
+    for (i, &ca) in a.as_bytes().iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_bytes.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (curr[j] + 1).min(prev[j + 1] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_bytes.len()]
 }
 
 fn parse_reaction_type(raw: &str) -> Result<ReactionType, McpError> {

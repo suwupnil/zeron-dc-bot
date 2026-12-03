@@ -12,7 +12,10 @@ async fn test_wal_pragmas_and_schema_migrations() {
 
     let db = DbStore::open(&db_path).expect("DbStore::open should succeed");
     assert_eq!(db.journal_mode().await.unwrap().to_lowercase(), "wal");
-    assert_eq!(db.schema_version().await.unwrap(), 1);
+    assert_eq!(
+        db.schema_version().await.unwrap(),
+        sidnorez::db::schema::CURRENT_SCHEMA_VERSION
+    );
 
     // Verify all expected tables & FTS5 virtual tables exist
     let tables: Vec<String> = db
@@ -40,6 +43,8 @@ async fn test_wal_pragmas_and_schema_migrations() {
         "channel_skills",
         "tool_approvals",
         "github_sync_state",
+        "channel_permissions",
+        "scheduled_automations",
     ] {
         assert!(
             tables.iter().any(|t| t == expected),
@@ -51,7 +56,10 @@ async fn test_wal_pragmas_and_schema_migrations() {
 
     // Re-opening is idempotent
     let db2 = DbStore::open(&db_path).expect("Re-opening DbStore should succeed");
-    assert_eq!(db2.schema_version().await.unwrap(), 1);
+    assert_eq!(
+        db2.schema_version().await.unwrap(),
+        sidnorez::db::schema::CURRENT_SCHEMA_VERSION
+    );
 }
 
 #[tokio::test]

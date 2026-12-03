@@ -26,6 +26,8 @@ Connect your Discord channels and threads to **Sidnorez** AI workspaces.
 - `/terminal`: Open a VM terminal session in Discord (Activity).
 - `/open`: Open the Sidnorez Control Dashboard in Discord (Activity).
 - `/preview <port>`: Open any localhost web server port on the VM inside Discord (Activity).
+- `/permissions [mode]`: Set channel permission policy (`ask`, `auto_allow`, or `yolo`).
+- `/schedule <time> <action> [frequency] [title]`: Schedule an automation synced with Discord Scheduled Events.
 - `/research <query> [depth]`: Perform deep web research and attach a detailed `.md` report.
 - `/status`: Inspect active chat session, origin, model, effort, directory, and monitoring state.
 - `/interrupt`: Stop a running agent turn immediately.

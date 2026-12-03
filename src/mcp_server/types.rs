@@ -622,6 +622,70 @@ pub struct OpenLocalhostPreviewParams {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct FindUserParams {
+    /// Discord Guild (server) ID string.
+    #[serde(deserialize_with = "de_snowflake")]
+    #[schemars(with = "String")]
+    pub guild_id: u64,
+    /// Partial name, username, display name, or nickname to fuzzy-search for.
+    pub query: String,
+    /// Maximum number of matches to return (1-25, default: 5).
+    pub limit: Option<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct UpdateMemberNicknameParams {
+    /// Discord Guild (server) ID string.
+    #[serde(deserialize_with = "de_snowflake")]
+    #[schemars(with = "String")]
+    pub guild_id: u64,
+    /// Target Discord member user ID string whose server nickname should change.
+    #[serde(deserialize_with = "de_snowflake")]
+    #[schemars(with = "String")]
+    pub user_id: u64,
+    /// New server nickname (max 32 chars), or null/empty to clear the nickname.
+    pub nickname: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct CreateAutomationParams {
+    /// Discord Channel ID string where the scheduled action/reminder will run.
+    #[serde(deserialize_with = "de_snowflake")]
+    #[schemars(with = "String")]
+    pub channel_id: u64,
+    /// Optional Discord Guild (server) ID string (needed to create the synced Discord Scheduled Event).
+    #[serde(default, deserialize_with = "de_opt_snowflake")]
+    #[schemars(with = "Option<String>")]
+    pub guild_id: Option<u64>,
+    /// Discord user ID string of the requester (defaults to bot if omitted).
+    #[serde(default, deserialize_with = "de_opt_snowflake")]
+    #[schemars(with = "Option<String>")]
+    pub creator_user_id: Option<u64>,
+    /// When to run (e.g. 'in 10m', 'every 1h', 'tomorrow', or RFC-3339 timestamp).
+    pub time: String,
+    /// Optional frequency: 'once', 'hourly', 'daily', 'weekly', or duration like 'every 30m'.
+    pub frequency: Option<String>,
+    /// Concise title for the Discord Scheduled Event.
+    pub title: String,
+    /// Natural-language instructions to execute when the schedule triggers (can include `<@user_id>`).
+    pub action_prompt: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct ListAutomationsParams {
+    /// Optional Discord Channel ID string to filter by.
+    #[serde(default, deserialize_with = "de_opt_snowflake")]
+    #[schemars(with = "Option<String>")]
+    pub channel_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct CancelAutomationParams {
+    /// Automation ID (UUID string) returned when creating the automation.
+    pub automation_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,20 +2,26 @@ use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
 use crate::dashboard::DashboardEvent;
 use crate::db::NewMessage;
 use crate::discord::commands::{
-    close, effort, help, interrupt, magpie, mcp, model, open, preview, research, resume, skills,
-    spawn, status, terminal,
+    close, effort, help, interrupt, magpie, mcp, model, open, permissions, preview, research,
+    resume, schedule, skills, spawn, status, terminal,
 };
 use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
 use crate::discord::topic;
 use crate::state::{AppState, MissedMessage, SessionOrigin};
 use serenity::all::{
-    ActionRowComponent, ActivityData, Channel, ChannelType, ComponentInteraction, Context,
-    CreateActionRow, CreateInputText, CreateInteractionResponse, CreateInteractionResponseMessage,
-    CreateMessage, CreateModal, CurrentUser, EventHandler, GetMessages, GuildChannel, GuildId,
-    GuildMemberUpdateEvent, InputTextStyle, Interaction, Member, Message, ModalInteraction, Ready,
+    ActionRowComponent, ActivityData, Channel, ChannelId, ChannelType, ComponentInteraction,
+    Context, CreateActionRow, CreateInputText, CreateInteractionResponse,
+    CreateInteractionResponseMessage, CreateMessage, CreateModal, CurrentUser, EventHandler,
+    GetMessages, GuildChannel, GuildId, GuildMemberUpdateEvent, InputTextStyle, Interaction,
+    Member, Message, ModalInteraction, Ready, ScheduledEvent, ScheduledEventStatus,
+    TypingStartEvent,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 fn extract_text_only(raw_content: &str) -> String {
@@ -91,9 +97,22 @@ fn format_media_summary(attachments: &[crate::media::MediaAttachment]) -> Option
     }
 }
 
+struct PendingUserBatch {
+    seq: u64,
+    latest_msg: Message,
+    latest_at: Instant,
+    texts: Vec<String>,
+    attachments: Vec<crate::media::MediaAttachment>,
+    is_mentioned: bool,
+    is_explicit: bool,
+}
+
 pub struct Handler {
     pub state: AppState,
     pub http_client: reqwest::Client,
+    scheduler_started: Arc<AtomicBool>,
+    typing_timestamps: Arc<Mutex<HashMap<(u64, u64), Instant>>>,
+    pending_batches: Arc<Mutex<HashMap<(u64, u64), PendingUserBatch>>>,
 }
 
 impl Handler {
@@ -101,6 +120,9 @@ impl Handler {
         Self {
             state,
             http_client: reqwest::Client::new(),
+            scheduler_started: Arc::new(AtomicBool::new(false)),
+            typing_timestamps: Arc::new(Mutex::new(HashMap::new())),
+            pending_batches: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -325,6 +347,11 @@ impl EventHandler for Handler {
 
         ctx.set_activity(Some(ActivityData::watching("Sidnorez AI sessions")));
 
+        if !self.scheduler_started.swap(true, Ordering::SeqCst) {
+            schedule::spawn_automation_runner(self.state.clone(), Arc::clone(&ctx.http));
+            info!("Started background scheduled automation runner");
+        }
+
         let commands = vec![
             spawn::register(),
             close::register(),
@@ -337,7 +364,9 @@ impl EventHandler for Handler {
             terminal::register(),
             open::register(),
             preview::register(),
+            permissions::register(),
             research::register(),
+            schedule::register(),
             status::register(),
             interrupt::register(),
             help::register(),
@@ -500,7 +529,9 @@ impl EventHandler for Handler {
                         | "launch"
                         | "open"
                         | "preview"
+                        | "permissions"
                         | "research"
+                        | "schedule"
                 );
                 if requires_session {
                     let channel_id = command.channel_id.get();
@@ -537,7 +568,9 @@ impl EventHandler for Handler {
                     "terminal" | "launch" => terminal::run(&ctx, &command, &self.state).await,
                     "open" => open::run(&ctx, &command, &self.state).await,
                     "preview" => preview::run(&ctx, &command, &self.state).await,
+                    "permissions" => permissions::run(&ctx, &command, &self.state).await,
                     "research" => research::run(&ctx, &command, &self.state).await,
+                    "schedule" => schedule::run(&ctx, &command, &self.state).await,
                     "status" => status::run(&ctx, &command, &self.state).await,
                     "interrupt" => interrupt::run(&ctx, &command, &self.state).await,
                     "help" => help::run(&ctx, &command).await,
@@ -626,7 +659,8 @@ impl EventHandler for Handler {
             return;
         }
 
-        let content = msg.content.trim();
+        let raw_content = msg.content.trim().to_string();
+        let content = raw_content.as_str();
         let has_attachments = !msg.attachments.is_empty() || !msg.sticker_items.is_empty();
         if content.is_empty() && !has_attachments {
             return;
@@ -753,6 +787,89 @@ impl EventHandler for Handler {
             }
         }
 
+        // Typing-aware message batching for human users in active sessions:
+        // group back-to-back messages from the same user while they are typing into one turn.
+        let mut msg = msg;
+        let mut attachments = attachments;
+        let mut media_summary = media_summary;
+        let mut is_mentioned = is_mentioned;
+        let mut is_explicit = is_explicit;
+        let grouped_content_owned: String;
+        let content: &str = if is_active && !msg.author.bot {
+            let batch_key = (channel_id, msg.author.id.get());
+            let my_seq = {
+                let mut map = self.pending_batches.lock().await;
+                let entry = map.entry(batch_key).or_insert_with(|| PendingUserBatch {
+                    seq: 0,
+                    latest_msg: msg.clone(),
+                    latest_at: Instant::now(),
+                    texts: Vec::new(),
+                    attachments: Vec::new(),
+                    is_mentioned: false,
+                    is_explicit: false,
+                });
+                entry.seq += 1;
+                entry.latest_msg = msg.clone();
+                entry.latest_at = Instant::now();
+                if !content.is_empty() {
+                    entry.texts.push(content.to_string());
+                }
+                entry.attachments.extend(attachments.clone());
+                entry.is_mentioned |= is_mentioned;
+                entry.is_explicit |= is_explicit;
+                entry.seq
+            };
+
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+            // If user sent a newer typing event after their last message, wait briefly (max 3x1.5s)
+            for _ in 0..3 {
+                let current_seq_and_at = {
+                    let map = self.pending_batches.lock().await;
+                    map.get(&batch_key).map(|b| (b.seq, b.latest_at))
+                };
+                let Some((cur_seq, last_msg_at)) = current_seq_and_at else {
+                    return;
+                };
+                if cur_seq != my_seq {
+                    return;
+                }
+                let still_typing = {
+                    let typing_map = self.typing_timestamps.lock().await;
+                    typing_map.get(&batch_key).is_some_and(|t| {
+                        *t > last_msg_at && t.elapsed() < std::time::Duration::from_secs(4)
+                    })
+                };
+                if !still_typing {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            }
+
+            let settled = {
+                let mut map = self.pending_batches.lock().await;
+                if map.get(&batch_key).is_some_and(|b| b.seq == my_seq) {
+                    map.remove(&batch_key)
+                } else {
+                    None
+                }
+            };
+            let Some(batch) = settled else {
+                return;
+            };
+            msg = batch.latest_msg;
+            attachments = batch.attachments;
+            media_summary = format_media_summary(&attachments);
+            is_mentioned = batch.is_mentioned;
+            is_explicit = batch.is_explicit;
+            let grouped_content_owned_ref = content;
+            let _ = grouped_content_owned_ref;
+            grouped_content_owned = batch.texts.join("\n");
+            grouped_content_owned.as_str()
+        } else {
+            raw_content.as_str()
+        };
+
         // If channel IS active, but bot was NOT explicitly mentioned or replied-to (and not a DM):
         // Use the decision model (Cloudflare Workers AI or heuristic fallback)
         if is_active && !is_explicit && !is_dm {
@@ -850,9 +967,13 @@ impl EventHandler for Handler {
             content.to_string()
         };
 
-        let clean_text_prompt = extract_text_only(&clean_prompt);
+        let mut clean_text_prompt = extract_text_only(&clean_prompt);
         if clean_text_prompt.is_empty() && attachments.is_empty() {
-            return;
+            if is_mentioned || is_reply_to_bot {
+                clean_text_prompt = "(pinged you — say hello or ask how you can help!)".to_string();
+            } else {
+                return;
+            }
         }
 
         // Retrieve or fork session for this channel or thread
@@ -1221,10 +1342,15 @@ impl EventHandler for Handler {
             }
             Err(e) => {
                 error!("Agent send_turn error: {}", e);
-                let err_msg = format!(
-                    "⚠️ **Agent Error:** {}\nPlease verify your Magpie gateway is running.",
-                    e
-                );
+                let err_str = e.to_string();
+                let hint = if err_str.contains("error decoding response body")
+                    || err_str.contains("error reading a body from connection")
+                {
+                    "Upstream model provider returned a truncated or unreadable response body — try again or switch `/model`."
+                } else {
+                    "Please verify your Magpie gateway is running."
+                };
+                let err_msg = format!("⚠️ **Agent Error:** {}\n{}", err_str, hint);
                 let _ = msg.reply(&ctx.http, err_msg).await;
             }
         }
@@ -1277,6 +1403,74 @@ impl EventHandler for Handler {
             .db
             .upsert_discord_user(new.id.get(), &new.name, new.global_name.as_deref(), new.bot)
             .await;
+    }
+
+    async fn typing_start(&self, _ctx: Context, event: TypingStartEvent) {
+        let key = (event.channel_id.get(), event.user_id.get());
+        let mut map = self.typing_timestamps.lock().await;
+        map.insert(key, Instant::now());
+    }
+
+    async fn guild_scheduled_event_delete(&self, ctx: Context, event: ScheduledEvent) {
+        if let Ok(Some(rec)) = self
+            .state
+            .db
+            .cancel_automation_by_discord_event(event.id.get())
+            .await
+        {
+            info!(
+                "Discord Scheduled Event {} deleted; cancelled linked automation '{}' in channel {}",
+                event.id, rec.id, rec.channel_id
+            );
+            let notice = format!(
+                "🗑️ Scheduled Event **{}** (`{}`) was cancelled from Discord Events — automation stopped.",
+                rec.title, rec.id
+            );
+            let _ = ChannelId::new(rec.channel_id)
+                .send_message(&ctx.http, CreateMessage::new().content(&notice))
+                .await;
+            if let Some(session) = self.state.get_session(rec.channel_id).await {
+                let _ = self
+                    .state
+                    .db
+                    .append_message(NewMessage {
+                        channel_id: rec.channel_id,
+                        chat_id: &session.chat_id,
+                        role: "user",
+                        author_name: Some("Discord Events"),
+                        content: &notice,
+                        reasoning: None,
+                        tool_calls_json: None,
+                        attachments_json: None,
+                        discord_message_id: None,
+                        created_at: None,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn guild_scheduled_event_update(&self, ctx: Context, event: ScheduledEvent) {
+        if event.status == ScheduledEventStatus::Canceled {
+            if let Ok(Some(rec)) = self
+                .state
+                .db
+                .cancel_automation_by_discord_event(event.id.get())
+                .await
+            {
+                info!(
+                    "Discord Scheduled Event {} marked Canceled; cancelled linked automation '{}' in channel {}",
+                    event.id, rec.id, rec.channel_id
+                );
+                let notice = format!(
+                    "🗑️ Scheduled Event **{}** (`{}`) was cancelled from Discord Events — automation stopped.",
+                    rec.title, rec.id
+                );
+                let _ = ChannelId::new(rec.channel_id)
+                    .send_message(&ctx.http, CreateMessage::new().content(&notice))
+                    .await;
+            }
+        }
     }
 }
 

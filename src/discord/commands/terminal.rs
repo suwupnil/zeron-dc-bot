@@ -58,6 +58,7 @@ pub async fn notify_worker_launch_mode(
     channel_id: u64,
     mode: &str,
 ) -> Result<(), LaunchModeError> {
+    state.set_activity_mode(channel_id, mode, None);
     notify_worker_launch_mode_with_command(state, channel_id, mode, None).await
 }
 
@@ -66,6 +67,7 @@ pub async fn notify_worker_preview_mode(
     channel_id: u64,
     port: u16,
 ) -> Result<(), LaunchModeError> {
+    state.set_activity_mode(channel_id, "preview", Some(port));
     notify_worker_preview_mode_client(
         &state.http_client,
         state.config.magpie_url.as_deref(),
@@ -172,6 +174,7 @@ pub async fn notify_worker_launch_mode_with_command(
     mode: &str,
     command: Option<&str>,
 ) -> Result<(), LaunchModeError> {
+    state.set_activity_mode(channel_id, mode, None);
     let deadline = std::time::Duration::from_millis(1600);
     let worker_fut = notify_worker_launch_mode_client_with_command(
         &state.http_client,

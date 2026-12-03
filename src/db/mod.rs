@@ -1,4 +1,5 @@
 pub mod history;
+pub mod schedules;
 pub mod schema;
 pub mod sessions;
 pub mod skills;
@@ -14,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
 pub use history::{MessageRecord, NewMessage};
+pub use schedules::ScheduledAutomationRecord;
 pub use skills::SkillRecord;
 pub use users::{DiscordUserRecord, GuildInfoRecord, GuildMemberView};
 
@@ -165,6 +167,82 @@ pub fn migrate_legacy_json_sync(
     }
 
     Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Ask,
+    AutoAllow,
+    Yolo,
+}
+
+impl PermissionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AutoAllow => "auto_allow",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto_allow" | "auto-allow" => Self::AutoAllow,
+            "yolo" => Self::Yolo,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Ask => "Ask (approve every gated action)",
+            Self::AutoAllow => "Auto Allow (decision model checks safety)",
+            Self::Yolo => "YOLO (execute directly; ask only for critical actions)",
+        }
+    }
+}
+
+impl DbStore {
+    pub async fn set_channel_permission_mode(
+        &self,
+        channel_id: u64,
+        mode: PermissionMode,
+    ) -> BotResult<()> {
+        let now = current_timestamp_u64() as i64;
+        let mode_str = mode.as_str().to_string();
+        let ch = channel_id as i64;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO channel_permissions (channel_id, mode, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(channel_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+                rusqlite::params![ch, mode_str, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_channel_permission_mode(&self, channel_id: u64) -> PermissionMode {
+        let ch = channel_id as i64;
+        let res: BotResult<Option<String>> = self
+            .with_conn(move |conn| {
+                let mut stmt =
+                    conn.prepare("SELECT mode FROM channel_permissions WHERE channel_id = ?1")?;
+                let mut rows = stmt.query(rusqlite::params![ch])?;
+                if let Some(row) = rows.next()? {
+                    let m: String = row.get(0)?;
+                    Ok(Some(m))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await;
+        match res {
+            Ok(Some(m)) => PermissionMode::from_str_lossy(&m),
+            _ => PermissionMode::Ask,
+        }
+    }
 }
 
 pub(crate) fn current_timestamp_u64() -> u64 {

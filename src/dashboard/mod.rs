@@ -158,6 +158,25 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[derive(Deserialize)]
+struct ActivityModeQuery {
+    channel_id: u64,
+}
+
+async fn activity_mode_handler(
+    State(state): State<DashboardState>,
+    axum::extract::Query(q): axum::extract::Query<ActivityModeQuery>,
+) -> Response {
+    match state.app_state.get_activity_mode(q.channel_id) {
+        Some(mode) => Json(serde_json::json!(mode)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "mode": null })),
+        )
+            .into_response(),
+    }
+}
+
 /// Build the embedded Axum `/dashboard` router.
 ///
 /// - `GET /dashboard` and `GET /dashboard/` serve the zero-Node embedded SPA without
@@ -183,6 +202,7 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             post(api::sync_github_to_discord),
         )
         .route("/dashboard/ws", get(ws::ws_handler))
+        .route("/__activity_mode", get(activity_mode_handler))
         .route("/preview/{port}", any(preview::preview_root_handler))
         .route(
             "/preview/{port}/{*subpath}",

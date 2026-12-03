@@ -147,8 +147,13 @@ async fn test_mcp_list_tools_and_memory_skills_roundtrip() {
         "discord_remove_role",
         "discord_edit_channel",
         "discord_update_bot_nickname",
+        "discord_update_member_nickname",
+        "discord_find_user",
         "discord_update_bot_profile",
         "discord_open_localhost_preview",
+        "discord_create_automation",
+        "discord_list_automations",
+        "discord_cancel_automation",
     ] {
         assert!(
             names.contains(&expected),

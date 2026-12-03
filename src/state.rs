@@ -92,6 +92,13 @@ pub struct MissedMessage {
     pub timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivityModeState {
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
@@ -105,6 +112,7 @@ pub struct AppState {
     pub sessions: Arc<RwLock<HashMap<u64, SessionData>>>,
     pub preferences: Arc<RwLock<Preferences>>,
     pub missed_messages: Arc<RwLock<HashMap<u64, Vec<MissedMessage>>>>,
+    pub activity_modes: Arc<std::sync::RwLock<HashMap<u64, ActivityModeState>>>,
     storage_path: PathBuf,
     preferences_path: PathBuf,
 }
@@ -139,11 +147,20 @@ impl AppState {
         let (dashboard_events, _) = broadcast::channel(256);
         let bridge = InteractionBridge::with_default_ttl_secs(config.approval_timeout_secs);
         let magpie = MagpieClient::from_config(&config);
+        let decision = DecisionClient::new(
+            config.cloudflare_account_id.clone(),
+            config.cloudflare_api_token.clone(),
+            config.cloudflare_model.clone(),
+            config.cloudflare_ai_endpoint.clone(),
+        )
+        .with_refresh_token(config.cloudflare_refresh_token.clone());
+
         let mut rig_backend = RigNativeBackend::new(magpie, db.clone())
             .with_bridge(bridge.clone())
             .with_default_model(config.default_model.clone())
             .with_approval_timeout(Duration::from_secs(config.approval_timeout_secs))
-            .with_dashboard_events(dashboard_events.clone());
+            .with_dashboard_events(dashboard_events.clone())
+            .with_decision(decision.clone());
         if let Some(ref memory_mcp_url) = config.magpie_memory_mcp_url {
             rig_backend = rig_backend
                 .with_mcp_endpoint(memory_mcp_url.clone(), config.magpie_gateway_key.clone());
@@ -186,13 +203,6 @@ impl AppState {
             None
         };
 
-        let decision = DecisionClient::new(
-            config.cloudflare_account_id.clone(),
-            config.cloudflare_api_token.clone(),
-            config.cloudflare_model.clone(),
-            config.cloudflare_ai_endpoint.clone(),
-        )
-        .with_refresh_token(config.cloudflare_refresh_token.clone());
         let http_client = reqwest::Client::builder()
             .user_agent("sidnorez/1.0")
             .connect_timeout(std::time::Duration::from_millis(800))
@@ -210,9 +220,29 @@ impl AppState {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             preferences: Arc::new(RwLock::new(Preferences::default())),
             missed_messages: Arc::new(RwLock::new(HashMap::new())),
+            activity_modes: Arc::new(std::sync::RwLock::new(HashMap::new())),
             storage_path,
             preferences_path,
         }
+    }
+
+    pub fn set_activity_mode(&self, channel_id: u64, mode: &str, port: Option<u16>) {
+        if let Ok(mut map) = self.activity_modes.write() {
+            map.insert(
+                channel_id,
+                ActivityModeState {
+                    mode: mode.to_string(),
+                    port,
+                },
+            );
+        }
+    }
+
+    pub fn get_activity_mode(&self, channel_id: u64) -> Option<ActivityModeState> {
+        self.activity_modes
+            .read()
+            .ok()
+            .and_then(|map| map.get(&channel_id).cloned())
     }
 
     pub async fn push_missed_message(&self, channel_id: u64, msg: MissedMessage) {
