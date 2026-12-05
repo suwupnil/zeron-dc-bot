@@ -10,7 +10,6 @@ use super::schema_for_args;
 const EMBEDDED_AGENTS_MD: &str = include_str!("../../../AGENTS.md");
 const EMBEDDED_README_MD: &str = include_str!("../../../README.md");
 const EMBEDDED_GEMINI_MD: &str = include_str!("../../../GEMINI.md");
-const EMBEDDED_CHANGES_MD: &str = include_str!("../../../changes.md");
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ManualArgs {
@@ -74,7 +73,7 @@ fn load_manual_docs(doc_filter: Option<&str>) -> Vec<(String, String)> {
         ("AGENTS.md", EMBEDDED_AGENTS_MD),
         ("README.md", EMBEDDED_README_MD),
         ("GEMINI.md", EMBEDDED_GEMINI_MD),
-        ("changes.md", EMBEDDED_CHANGES_MD),
+        ("changes.md", ""),
     ];
 
     let filter_lower = doc_filter
