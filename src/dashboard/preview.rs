@@ -108,6 +108,53 @@ async fn proxy_to_localhost(port: u16, subpath: &str, req: Request) -> Response 
 
     let upstream = match builder.send().await {
         Ok(r) => r,
+        Err(first_err) if first_err.is_connect() => {
+            // Fallback to IPv6 loopback [::1] for Node/Vite servers that bind only ::1
+            let ipv6_url = if clean_sub.is_empty() {
+                format!("http://[::1]:{}/{}", port, query)
+            } else {
+                format!("http://[::1]:{}/{}{}", port, clean_sub, query)
+            };
+            let mut retry = client.request(
+                reqwest::Method::from_bytes(method.as_str().as_bytes())
+                    .unwrap_or(reqwest::Method::GET),
+                &ipv6_url,
+            );
+            for (name, val) in incoming_headers.iter() {
+                let lower = name.as_str().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host"
+                        | "authorization"
+                        | "connection"
+                        | "content-length"
+                        | "accept-encoding"
+                        | "cf-connecting-ip"
+                        | "cf-ray"
+                ) {
+                    continue;
+                }
+                if let Ok(v) = val.to_str() {
+                    retry = retry.header(name.as_str(), v);
+                }
+            }
+            if !body_bytes.is_empty() {
+                retry = retry.body(body_bytes.to_vec());
+            }
+            match retry.send().await {
+                Ok(r) => r,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "Failed to reach localhost:{} ({}). Is your local web server running?",
+                            port, first_err
+                        ),
+                    )
+                        .into_response();
+                }
+            }
+        }
         Err(e) => {
             return (
                 StatusCode::BAD_GATEWAY,

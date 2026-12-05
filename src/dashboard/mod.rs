@@ -204,6 +204,7 @@ pub fn dashboard_router(state: DashboardState) -> Router {
         .route("/dashboard/ws", get(ws::ws_handler))
         .route("/__activity_mode", get(activity_mode_handler))
         .route("/preview/{port}", any(preview::preview_root_handler))
+        .route("/preview/{port}/", any(preview::preview_root_handler))
         .route(
             "/preview/{port}/{*subpath}",
             any(preview::preview_path_handler),
@@ -410,13 +411,15 @@ mod tests {
         assert!(port >= 1024);
 
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = upstream.accept().await {
-                let mut buf = [0u8; 1024];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&buf[..n]);
-                assert!(req_str.contains("GET /hello"));
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Frame-Options: DENY\r\nContent-Length: 17\r\n\r\n<h1>Preview!</h1>";
-                let _ = sock.write_all(resp.as_bytes()).await;
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = upstream.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    assert!(req_str.contains("GET /hello") || req_str.contains("GET / "));
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Frame-Options: DENY\r\nContent-Length: 17\r\n\r\n<h1>Preview!</h1>";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
             }
         });
 
@@ -443,5 +446,15 @@ mod tests {
         assert!(ok.headers().get("x-frame-options").is_none());
         let body = ok.text().await.unwrap();
         assert_eq!(body, "<h1>Preview!</h1>");
+
+        // Trailing slash root `/preview/{port}/` must also return 200 OK
+        let root_slash = client
+            .get(format!("{}/preview/{}/", base_url, port))
+            .header(AUTHORIZATION, format!("Bearer {}", secret))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(root_slash.status(), StatusCode::OK);
+        assert_eq!(root_slash.text().await.unwrap(), "<h1>Preview!</h1>");
     }
 }

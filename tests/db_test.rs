@@ -45,6 +45,8 @@ async fn test_wal_pragmas_and_schema_migrations() {
         "github_sync_state",
         "channel_permissions",
         "scheduled_automations",
+        "messages_fts",
+        "crab_runs",
     ] {
         assert!(
             tables.iter().any(|t| t == expected),

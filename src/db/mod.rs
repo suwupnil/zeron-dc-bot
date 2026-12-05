@@ -1,3 +1,4 @@
+pub mod crabs;
 pub mod history;
 pub mod schedules;
 pub mod schema;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
+pub use crabs::{CrabRunRecord, CrabSubtaskState};
 pub use history::{MessageRecord, NewMessage};
 pub use schedules::ScheduledAutomationRecord;
 pub use skills::SkillRecord;

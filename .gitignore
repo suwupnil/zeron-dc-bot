@@ -41,3 +41,5 @@ cloudflare/worker/wrangler.jsonc
 .gemini/
 
 media_cache/
+
+changes.md

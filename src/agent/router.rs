@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::{
     AgentBackend, AgentEvent, AgentTurnOutput, BackendSessionHandle, ChatMessageRecord,
-    HarnessInfo, ModelInfo, SessionSpec,
+    CompactionResult, ContextStats, HarnessInfo, ModelInfo, SessionSpec,
 };
 use crate::error::BotResult;
 use crate::state::SessionData;
@@ -95,6 +95,34 @@ impl BackendRouter {
     ) -> BotResult<Vec<ChatMessageRecord>> {
         self.backend_for_session(session)
             .read_history(session, limit)
+            .await
+    }
+
+    pub async fn send_scoped_turn(
+        &self,
+        session: &SessionData,
+        prompt: &str,
+        read_only_only: bool,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> BotResult<AgentTurnOutput> {
+        self.backend_for_session(session)
+            .send_scoped_turn(session, prompt, read_only_only, event_tx)
+            .await
+    }
+
+    pub async fn compact_session(
+        &self,
+        session: &SessionData,
+        focus: Option<&str>,
+    ) -> BotResult<CompactionResult> {
+        self.backend_for_session(session)
+            .compact_session(session, focus)
+            .await
+    }
+
+    pub async fn inspect_context(&self, session: &SessionData) -> BotResult<ContextStats> {
+        self.backend_for_session(session)
+            .inspect_context(session)
             .await
     }
 }

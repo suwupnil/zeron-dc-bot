@@ -37,17 +37,16 @@
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1. Dual-Backend Execution (`BackendRouter`)
-- **`RigNativeBackend` (`"rig"`):** Native Rust agent runtime powered by `rig-core` / `rig-agent` over Magpie's OpenAI-compatible `/v1` gateway (`MAGPIE_GATEWAY_URL`). Includes built-in workspace tools (`ReadFileTool`, `ListDirTool`, `GrepTool`, `WriteFileTool`, `EditFileTool`, `ShellExecTool` gated by `InteractionBridge`), FTS5 memory/skill tools, and optional `rig-rmcp` external MCP endpoints.
-- **`SidnorezMcpBackend` (`"sidnorez"`):** Wraps `SidnorezClient` over stdio JSON-RPC 2.0 (`sidnorez mcp`) for local Sidnorez harnesses (`codex`, `claude-code`, `devin`, etc.).
-- **Routing (`DEFAULT_BACKEND`):** Supports `auto`, `rig`, or `sidnorez`.
+### 1. Native Rust Execution (`BackendRouter` & `RigNativeBackend`)
+- **`RigNativeBackend` (`"rig"`):** Native Rust agent runtime powered by `rig-core` / `rig-agent` over Magpie's OpenAI-compatible `/v1` gateway (`MAGPIE_GATEWAY_URL`). Includes built-in workspace tools (`read_file`, `list_dir`, `grep`, `write_file`, `edit_file`, `copy_file`, `delete_file`, `send_file`, `workspace_organise`, `shell_exec` with detached `background` mode), `manual` self-documentation search, `search_history` cross-conversation FTS5 search, `skill_read`, and on-demand MCP loading via `use_server`.
+- **Token-Budget Context Management:** Replaces fixed turn limits with model context-window awareness (`ModelInfo.context_window`, 128k fallback), auto-compacting older turns via Magpie summary at ~82% capacity (persisted as `role = "summary"` in SQLite with oldest-first truncation fallback), plus `/compact` and `/context`.
 
-### 2. SQLite + FTS5 Persistence (`DbStore`)
+### 2. SQLite + FTS5 Persistence (`DbStore`, Schema v3)
 All state is persisted in SQLite WAL mode (`SQLITE_DB_PATH`, default `./sidnorez.db`) with FTS5 full-text search:
-- `sessions` & `preferences`: Channel/thread bindings, harness/model/effort preferences, and legacy `./sessions.json` auto-migration.
-- `messages`: Full turn history, reasoning, and tool call records.
-- `memory_fts` & `skills_fts`: Porter-stemmed FTS5 indexes for persistent `/memory` entries and indexed `SKILL.md` skills.
-- `tool_approvals` & `github_sync_state`: Audit log for `InteractionBridge` approvals/modals and synced GitHub PRs, issues, and workflow runs.
+- `sessions`, `preferences`, & `channel_permissions`: Channel/thread bindings, harness/model/effort preferences, and per-channel `/permissions` mode (`ask`, `auto_allow`, `yolo`).
+- `messages` & `messages_fts`: Full turn history, reasoning, tool call records, compaction summaries, and Porter-stemmed cross-conversation FTS5 search (`search_history`).
+- `skills` & `skills_fts`: Porter-stemmed FTS5 index for `SKILL.md` skills (up to 100 token-budgeted skills in preamble).
+- `crab_runs`, `scheduled_automations`, `tool_approvals`, & `github_sync_state`: `/crabs` subagent swarm runs, natural-language & `/schedule` automations synced with Discord Scheduled Events, `InteractionBridge` approvals/modals, and synced GitHub PRs, issues, and workflow runs.
 
 ### 3. Embedded `axum` Control Plane (`/dashboard`, `/healthz`)
 - **Discord Control MCP (`/mcp`):** `rmcp 3.12` Streamable HTTP server (`DiscordControlServer`) protected by ``, exposing guild/channel/thread/role/event management, Components V2 cards, FTS5 memory/skill tools, interactive modal forms, and `[GATED]` destructive operations.
@@ -75,8 +74,14 @@ All state is persisted in SQLite WAL mode (`SQLITE_DB_PATH`, default `./sidnorez
 | `/magpie` | Launch the Magpie Web UI Activity iframe | Discord native Activity integration (requires `MAGPIE_URL` & `UPDATE_SECRET`). |
 | `/terminal` | Launch embedded VM terminal Activity | Discord native Activity integration (requires `MAGPIE_URL` & `UPDATE_SECRET`). |
 | `/open` | Launch the embedded Control Dashboard Activity (`/dashboard`) | Zero-Node Activity SPA with live WebSocket & `DASHBOARD_SECRET` auth (requires `MAGPIE_URL` & `UPDATE_SECRET`). |
-| `/memory <search\|add\|forget>` | Search, add, or delete persistent FTS5 memories | Backed by SQLite `memory_fts` (`porter unicode61`) scoped by `global` or `channel:<id>`. |
-| `/status` | View current chat session, active model, and directory | Displays live session info and decision model state. |
+| `/preview <port>` | Preview any VM localhost web port inside Discord Activity | Reverse-proxied via `/preview/{port}/` with IPv4/IPv6 loopback fallback and `X-Frame-Options` stripping. |
+| `/permissions [mode]` | Set channel tool approval policy (`ask`, `auto_allow`, `yolo`) | Controls `InteractionBridge` gating for shell and file-mutating tools. |
+| `/schedule <time> <action>` | Create scheduled automations synced with Discord Events | Supports one-off and recurring schedules plus Discord Event cancellation sync. |
+| `/research <query> [depth]` | Deep web research with `.md` report attachment | Runs multi-step web lookup and posts a downloadable markdown summary. |
+| `/crabs <task> [count]` | Launch up to 10 parallel subagent crabs (read-only by default) | Bounded concurrency (5), live per-crab progress updates, SQLite persistence (`crab_runs`), and synthesis. |
+| `/compact [focus]` | Summarize older turns into a SQLite `summary` checkpoint | Frees context window tokens while preserving recent turns verbatim. |
+| `/context` | Inspect model context window usage and token breakdown | Displays window size, 82% auto-compact threshold, preamble/history tokens, and summary state. |
+| `/status` | View current chat session, active model, and directory | Displays live session info, decision model state, and recent `/crabs` runs. |
 | `/interrupt` | Stop a currently running agent turn immediately | Calls Sidnorez MCP `interrupt_chat`. |
 | `/help` | Display interactive guide and command manual | Ephemeral formatted markdown manual. |
 

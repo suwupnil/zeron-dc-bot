@@ -41,6 +41,25 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                 "Fallback heuristic (Cloudflare unconfigured)".to_string()
             };
 
+            let crabs_section = match state.db.list_crab_runs_for_channel(channel_id, 3).await {
+                Ok(runs) if !runs.is_empty() => {
+                    let lines: Vec<String> = runs
+                        .into_iter()
+                        .map(|r| {
+                            let short: String = r.task.chars().take(60).collect();
+                            format!(
+                                "  - `{}` [{}]: {}",
+                                &r.id[..8.min(r.id.len())],
+                                r.status,
+                                short.replace('\n', " ")
+                            )
+                        })
+                        .collect();
+                    format!("\n- **Recent Crab Runs:**\n{}", lines.join("\n"))
+                }
+                _ => String::new(),
+            };
+
             format!(
                 "📊 **Sidnorez Session Status**\n\
                  - **Chat ID:** `{}`\n\
@@ -51,7 +70,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                  - **Active Model:** `{}`\n\
                  - **Effort:** `{}`\n\
                  - **Project Directory:** `{}`\n\
-                 - **Decision Model:** {}",
+                 - **Decision Model:** {}{}",
                 s.chat_id,
                 origin_desc,
                 monitor_status,
@@ -62,6 +81,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction, state: &AppState) 
                 s.effort.as_deref().unwrap_or("default"),
                 if s.project_dir.is_empty() { "No directory" } else { &s.project_dir },
                 decision_model_desc,
+                crabs_section,
             )
         }
         None => {

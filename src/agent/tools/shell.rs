@@ -22,8 +22,10 @@ pub struct ShellExecArgs {
     pub command: String,
     /// Optional working directory relative to workspace root (defaults to ".").
     pub cwd: Option<String>,
-    /// Timeout in seconds (defaults to 30, max 120).
+    /// Timeout in seconds (defaults to 30, max 120). Ignored when `background` is true.
     pub timeout_secs: Option<u64>,
+    /// Run detached in the background (useful for dev servers like `python3 -m http.server` or `npm run dev`).
+    pub background: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -44,7 +46,7 @@ impl Tool for ShellExecTool {
     type Error = rig_core::tool::ToolExecutionError;
 
     fn description(&self) -> String {
-        "Execute a shell command inside the workspace (requires interactive approval).".to_string()
+        "Execute a shell command inside the workspace (requires interactive approval unless channel permissions allow). Set `background: true` for persistent dev servers (e.g. `python3 -m http.server`, `npm run dev`).".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -90,6 +92,41 @@ impl Tool for ShellExecTool {
                 Some(cmd_trimmed.to_string()),
             )
             .await?;
+
+            if args.background.unwrap_or(false) {
+                let mut bg_cmd = std::process::Command::new("sh");
+                bg_cmd
+                    .arg("-c")
+                    .arg(cmd_trimmed)
+                    .current_dir(&cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    bg_cmd.process_group(0);
+                }
+                let mut child = bg_cmd.spawn().map_err(|e| {
+                    WorkspaceToolError::Execution(format!(
+                        "Failed to spawn background process: {}",
+                        e
+                    ))
+                })?;
+                let pid = child.id();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(WorkspaceToolError::Execution(format!(
+                        "Background process exited immediately with status {}",
+                        status
+                    )));
+                }
+                std::mem::forget(child);
+                return Ok(format!(
+                    "Started detached background process (PID: {pid}) in '{}'.",
+                    cwd.display()
+                ));
+            }
 
             let timeout_secs = args
                 .timeout_secs
@@ -181,6 +218,7 @@ mod tests {
                     command: "echo hi".to_string(),
                     cwd: None,
                     timeout_secs: None,
+                    background: None,
                 },
             )
             .await
@@ -197,11 +235,35 @@ mod tests {
                     command: "echo hello_shell".to_string(),
                     cwd: None,
                     timeout_secs: Some(5),
+                    background: None,
                 },
             )
             .await
             .unwrap();
         assert!(out.contains("exit_code: 0"));
         assert!(out.contains("hello_shell"));
+    }
+
+    #[tokio::test]
+    async fn test_shell_exec_background() {
+        let dir = TempDir::new().unwrap();
+        let db = crate::db::DbStore::open_in_memory().unwrap();
+        let ctx = ToolExecutionContext::new(dir.path(), 1, db)
+            .with_approval_hook(Arc::new(MockHook(true)));
+        let tool = ShellExecTool::new(ctx);
+        let mut tc = ToolContext::new();
+        let out = tool
+            .call(
+                &mut tc,
+                ShellExecArgs {
+                    command: "sleep 2".to_string(),
+                    cwd: None,
+                    timeout_secs: None,
+                    background: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("Started detached background process (PID:"));
     }
 }

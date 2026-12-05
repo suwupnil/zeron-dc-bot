@@ -108,6 +108,7 @@ impl MagpieAgentConfig {
                         .filter(|s| !s.is_empty()),
                     description: None,
                     reasoning_levels: m.efforts.unwrap_or_default(),
+                    context_window: None,
                 })
                 .collect(),
         )
@@ -133,6 +134,14 @@ struct MagpieModelEntry {
     reasoning_levels: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     supported_reasoning_levels: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    context_length: Option<u64>,
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    max_context_length: Option<u64>,
+    #[serde(default)]
+    input_token_limit: Option<u64>,
 }
 
 impl MagpieClient {
@@ -332,11 +341,18 @@ fn map_model_entry(entry: MagpieModelEntry) -> ModelInfo {
         entry.reasoning_levels.as_deref(),
     );
 
+    let context_window = entry
+        .context_window
+        .or(entry.context_length)
+        .or(entry.max_context_length)
+        .or(entry.input_token_limit);
+
     ModelInfo {
         id: entry.id,
         label,
         description: resolved_description,
         reasoning_levels,
+        context_window,
     }
 }
 

@@ -2,7 +2,7 @@ use crate::error::BotResult;
 use rusqlite::Connection;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 fn current_timestamp() -> i64 {
     SystemTime::now()
@@ -59,8 +59,57 @@ pub fn run_migrations(conn: &mut Connection) -> BotResult<()> {
         tx.commit()?;
     }
 
+    if current_version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V3_MIGRATION_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![3i64, current_timestamp()],
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
+
+const V3_MIGRATION_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    author_name,
+    content='messages',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content, author_name)
+    VALUES (new.id, new.content, COALESCE(new.author_name, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content, author_name)
+    VALUES ('delete', old.id, old.content, COALESCE(old.author_name, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content, author_name)
+    VALUES ('delete', old.id, old.content, COALESCE(old.author_name, ''));
+    INSERT INTO messages_fts(rowid, content, author_name)
+    VALUES (new.id, new.content, COALESCE(new.author_name, ''));
+END;
+
+INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+
+CREATE TABLE IF NOT EXISTS crab_runs (
+    id              TEXT PRIMARY KEY,
+    channel_id      INTEGER NOT NULL,
+    parent_chat_id  TEXT NOT NULL,
+    task            TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    subtasks_json   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    completed_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_crab_runs_channel ON crab_runs(channel_id, created_at DESC);
+"#;
 
 const V2_MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS channel_permissions (

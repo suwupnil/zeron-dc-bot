@@ -2,8 +2,8 @@ use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
 use crate::dashboard::DashboardEvent;
 use crate::db::NewMessage;
 use crate::discord::commands::{
-    close, effort, help, interrupt, magpie, mcp, model, open, permissions, preview, research,
-    resume, schedule, skills, spawn, status, terminal,
+    close, context, crabs, effort, help, interrupt, magpie, mcp, model, open, permissions, preview,
+    research, resume, schedule, skills, spawn, status, terminal,
 };
 use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
@@ -367,6 +367,9 @@ impl EventHandler for Handler {
             permissions::register(),
             research::register(),
             schedule::register(),
+            crabs::register(),
+            context::register_compact(),
+            context::register_context(),
             status::register(),
             interrupt::register(),
             help::register(),
@@ -571,6 +574,9 @@ impl EventHandler for Handler {
                     "permissions" => permissions::run(&ctx, &command, &self.state).await,
                     "research" => research::run(&ctx, &command, &self.state).await,
                     "schedule" => schedule::run(&ctx, &command, &self.state).await,
+                    "crabs" => crabs::run(&ctx, &command, &self.state).await,
+                    "compact" => context::run_compact(&ctx, &command, &self.state).await,
+                    "context" => context::run_context(&ctx, &command, &self.state).await,
                     "status" => status::run(&ctx, &command, &self.state).await,
                     "interrupt" => interrupt::run(&ctx, &command, &self.state).await,
                     "help" => help::run(&ctx, &command).await,
@@ -1081,6 +1087,7 @@ impl EventHandler for Handler {
         let dash_tx = self.state.dashboard_events.clone();
         let progress_http = ctx.http.clone();
         let progress_channel = msg.channel_id;
+        let stream_thinking_live = session.origin == SessionOrigin::Spawn;
         let forward_handle = tokio::spawn(async move {
             use crate::agent::AgentEvent;
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1200));
@@ -1089,14 +1096,64 @@ impl EventHandler for Handler {
             let mut phase = "Thinking...".to_string();
             let mut tool_log: Vec<String> = Vec::new();
             let mut dirty = false;
+            let mut thinking_buf = String::new();
+            let mut streamed_thinking = false;
             let started = std::time::Instant::now();
+
+            async fn flush_thinking(
+                buf: &mut String,
+                channel: serenity::all::ChannelId,
+                http: &serenity::http::Http,
+                streamed: &mut bool,
+            ) {
+                let raw = std::mem::take(buf);
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let mut formatted = String::new();
+                let mut last_blank = false;
+                for line in trimmed.lines() {
+                    let l = line.trim();
+                    if l.is_empty() {
+                        if !last_blank && !formatted.is_empty() {
+                            formatted.push('\n');
+                            last_blank = true;
+                        }
+                    } else {
+                        formatted.push_str(&format!("-# {}\n", l));
+                        last_blank = false;
+                    }
+                }
+                if formatted.trim().is_empty() {
+                    return;
+                }
+                *streamed = true;
+                for chunk in MessageChunker::split_message(formatted.trim(), 1950) {
+                    let _ = channel
+                        .send_message(http, serenity::all::CreateMessage::new().content(chunk))
+                        .await;
+                }
+            }
 
             loop {
                 tokio::select! {
                     maybe_ev = event_rx.recv() => {
                         let Some(event) = maybe_ev else { break; };
                         match &event {
-                            AgentEvent::ReasoningDelta(_) => {
+                            AgentEvent::ReasoningDelta(delta) => {
+                                if stream_thinking_live && !delta.is_empty() {
+                                    thinking_buf.push_str(delta);
+                                    if thinking_buf.len() >= 1400 && delta.contains('\n') {
+                                        flush_thinking(
+                                            &mut thinking_buf,
+                                            progress_channel,
+                                            &progress_http,
+                                            &mut streamed_thinking,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 if phase != "Reasoning..." {
                                     phase = "Reasoning...".to_string();
                                     dirty = true;
@@ -1109,6 +1166,15 @@ impl EventHandler for Handler {
                                 }
                             }
                             AgentEvent::ToolCallStarted { name, args_preview, .. } => {
+                                if stream_thinking_live {
+                                    flush_thinking(
+                                        &mut thinking_buf,
+                                        progress_channel,
+                                        &progress_http,
+                                        &mut streamed_thinking,
+                                    )
+                                    .await;
+                                }
                                 let preview: String = args_preview.chars().take(60).collect();
                                 phase = format!("Running `{}`", name);
                                 tool_log.push(format!("⏳ `{}` {}", name, preview));
@@ -1155,7 +1221,16 @@ impl EventHandler for Handler {
                     }
                 }
             }
-            status_msg_id
+            if stream_thinking_live {
+                flush_thinking(
+                    &mut thinking_buf,
+                    progress_channel,
+                    &progress_http,
+                    &mut streamed_thinking,
+                )
+                .await;
+            }
+            (status_msg_id, streamed_thinking)
         });
 
         let send_res = self
@@ -1164,7 +1239,7 @@ impl EventHandler for Handler {
             .send_turn(&session, &formatted_user_msg, event_tx)
             .await;
 
-        let progress_msg_id = forward_handle.await.ok().flatten();
+        let (progress_msg_id, streamed_thinking) = forward_handle.await.unwrap_or((None, false));
         if let Some(mid) = progress_msg_id {
             let _ = msg.channel_id.delete_message(&ctx.http, mid).await;
         }
@@ -1213,7 +1288,7 @@ impl EventHandler for Handler {
                 // Requirement 5: show thought process in Discord only in chats spawned by /spawn
                 // All thought lines prefixed with -# so that it appears small in Discord
                 let mut full_output = String::new();
-                if is_spawn_origin {
+                if is_spawn_origin && !streamed_thinking {
                     if let Some(ref reasoning) = reasoning_opt {
                         let mut last_blank = false;
                         for line in reasoning.lines() {

@@ -29,6 +29,9 @@ Connect your Discord channels and threads to **Sidnorez** AI workspaces.
 - `/permissions [mode]`: Set channel permission policy (`ask`, `auto_allow`, or `yolo`).
 - `/schedule <time> <action> [frequency] [title]`: Schedule an automation synced with Discord Scheduled Events.
 - `/research <query> [depth]`: Perform deep web research and attach a detailed `.md` report.
+- `/crabs <task> [count] [allow_writes]`: Launch parallel subagent crabs (read-only by default) and synthesize results.
+- `/compact [focus]`: Summarize older conversation history to free up context window tokens.
+- `/context`: Inspect current model context window usage and token budget.
 - `/status`: Inspect active chat session, origin, model, effort, directory, and monitoring state.
 - `/interrupt`: Stop a running agent turn immediately.
 - `/help`: Show this guide.

@@ -38,6 +38,8 @@ pub struct ModelInfo {
     pub description: Option<String>,
     #[serde(default)]
     pub reasoning_levels: Vec<String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 /// Parameters for creating a new backend session.
@@ -109,6 +111,28 @@ pub struct ChatMessageRecord {
     pub created_at: Option<u64>,
 }
 
+/// Context window usage snapshot for `/context`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextStats {
+    pub model_id: String,
+    pub context_window: usize,
+    pub threshold_tokens: usize,
+    pub preamble_tokens: usize,
+    pub history_tokens: usize,
+    pub total_tokens: usize,
+    pub history_messages: usize,
+    pub has_summary: bool,
+}
+
+/// Summary outcome returned by `/compact`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactionResult {
+    pub messages_compacted: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub summary_preview: String,
+}
+
 /// Unified execution backend interface for native Rig/Magpie and Zeron MCP runtimes.
 #[async_trait::async_trait]
 pub trait AgentBackend: Send + Sync {
@@ -127,6 +151,27 @@ pub trait AgentBackend: Send + Sync {
         prompt: &str,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> BotResult<AgentTurnOutput>;
+    /// Scoped subagent turn (isolated history, read-only tools preferred) used by `/crabs`.
+    async fn send_scoped_turn(
+        &self,
+        session: &SessionData,
+        prompt: &str,
+        read_only_only: bool,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> BotResult<AgentTurnOutput> {
+        let _ = read_only_only;
+        self.send_turn(session, prompt, event_tx).await
+    }
+    async fn compact_session(
+        &self,
+        _session: &SessionData,
+        _focus: Option<&str>,
+    ) -> BotResult<CompactionResult> {
+        Ok(CompactionResult::default())
+    }
+    async fn inspect_context(&self, _session: &SessionData) -> BotResult<ContextStats> {
+        Ok(ContextStats::default())
+    }
     async fn interrupt(&self, session: &SessionData) -> BotResult<()>;
     async fn archive(&self, session: &SessionData, archived: bool) -> BotResult<()>;
     async fn read_history(

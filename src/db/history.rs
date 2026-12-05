@@ -197,4 +197,104 @@ Tool calls or actions from earlier ran on the previous provider; continue natura
             formatted_history
         )))
     }
+
+    /// Full-text search across all stored messages (all channels, sessions, threads, and DMs)
+    /// using the SQLite FTS5 `messages_fts` index.
+    pub async fn search_messages_fts(
+        &self,
+        raw_query: &str,
+        channel_id: Option<u64>,
+        limit: usize,
+    ) -> BotResult<Vec<MessageRecord>> {
+        let Some(fts_query) = crate::db::sanitize_fts5_query(raw_query) else {
+            return Ok(Vec::new());
+        };
+        let lim = limit.clamp(1, 50) as i64;
+        self.with_conn(move |conn| {
+            let mut out = Vec::new();
+            if let Some(ch) = channel_id {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.channel_id, m.chat_id, m.role, m.author_name, m.content,
+                            m.reasoning, m.tool_calls_json, m.attachments_json,
+                            m.discord_message_id, m.created_at
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.rowid
+                     WHERE messages_fts MATCH ?1 AND m.channel_id = ?2
+                     ORDER BY rank, m.created_at DESC
+                     LIMIT ?3",
+                )?;
+                let mut rows = stmt.query(params![fts_query, ch as i64, lim])?;
+                while let Some(r) = rows.next()? {
+                    out.push(row_to_message(r)?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.channel_id, m.chat_id, m.role, m.author_name, m.content,
+                            m.reasoning, m.tool_calls_json, m.attachments_json,
+                            m.discord_message_id, m.created_at
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.rowid
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY rank, m.created_at DESC
+                     LIMIT ?2",
+                )?;
+                let mut rows = stmt.query(params![fts_query, lim])?;
+                while let Some(r) = rows.next()? {
+                    out.push(row_to_message(r)?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_messages_fts_search_across_sessions() {
+        let db = DbStore::open_in_memory().unwrap();
+        db.append_message(NewMessage {
+            channel_id: 100,
+            chat_id: "chat-a",
+            role: "user",
+            author_name: Some("swapnil"),
+            content: "Deploy the quantum portfolio optimizer on port 2345",
+            reasoning: None,
+            tool_calls_json: None,
+            attachments_json: None,
+            discord_message_id: None,
+            created_at: Some(1000),
+        })
+        .await
+        .unwrap();
+        db.append_message(NewMessage {
+            channel_id: 200,
+            chat_id: "chat-b",
+            role: "assistant",
+            author_name: Some("jaadu"),
+            content: "Finished setting up Cloudflare preview proxy for port 8099",
+            reasoning: None,
+            tool_calls_json: None,
+            attachments_json: None,
+            discord_message_id: None,
+            created_at: Some(1001),
+        })
+        .await
+        .unwrap();
+
+        let hits = db
+            .search_messages_fts("quantum optimizer", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].channel_id, 100);
+        assert_eq!(hits[0].chat_id, "chat-a");
+
+        let filtered = db.search_messages_fts("port", Some(200), 10).await.unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].channel_id, 200);
+    }
 }

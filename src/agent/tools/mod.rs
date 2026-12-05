@@ -1,4 +1,7 @@
 pub mod fs;
+pub mod history_tools;
+pub mod manual;
+pub mod mcp_loader;
 pub mod shell;
 pub mod skill_tools;
 

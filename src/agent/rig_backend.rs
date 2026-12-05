@@ -22,31 +22,78 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agent::tools::fs::{
-    CopyFileTool, DeleteFileTool, EditFileTool, GrepTool, ListDirTool, ReadFileTool,
+    CopyFileTool, DeleteFileTool, EditFileTool, GrepTool, ListDirTool, ReadFileTool, SendFileTool,
     WorkspaceOrganiseTool, WriteFileTool,
 };
+use crate::agent::tools::history_tools::SearchHistoryTool;
+use crate::agent::tools::manual::ManualTool;
+use crate::agent::tools::mcp_loader::{AvailableMcpServer, UseServerTool};
 use crate::agent::tools::shell::ShellExecTool;
 use crate::agent::tools::skill_tools::SkillReadTool;
 use crate::agent::tools::{ApprovalHook, ToolExecutionContext};
 use crate::agent::{
     AgentBackend, AgentEvent, AgentTurnOutput, BackendSessionHandle, ChatMessageRecord,
-    HarnessInfo, MagpieClient, ModelInfo, RecordedToolCall, SessionSpec,
+    CompactionResult, ContextStats, HarnessInfo, MagpieClient, ModelInfo, RecordedToolCall,
+    SessionSpec,
 };
 use crate::bridge::InteractionBridge;
 use crate::dashboard::DashboardEvent;
+use crate::db::history::{MessageRecord, NewMessage};
 use crate::db::DbStore;
 use crate::error::{BotError, BotResult};
 use crate::state::{SessionData, SessionOrigin};
 
-const MAX_HISTORY_TURNS: u32 = 20;
-const MAX_SKILLS_CONTEXT: u32 = 40;
-const DEFAULT_MAX_AGENT_TURNS: usize = 25;
+const MAX_HISTORY_FETCH: u32 = 400;
+const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 128_000;
+const COMPACTION_TRIGGER_RATIO: f64 = 0.82;
+const COMPACTION_KEEP_RECENT_TOKENS: usize = 16_000;
+const MAX_SKILLS_CONTEXT: u32 = 100;
+const MAX_SKILLS_PREAMBLE_TOKENS: usize = 4_000;
+const DEFAULT_MAX_AGENT_TURNS: usize = 9999;
 
 /// Optional external Streamable HTTP MCP server endpoint for `rig-rmcp`.
 #[derive(Debug, Clone)]
 pub struct McpEndpointConfig {
+    pub name: String,
+    pub description: String,
+    pub always_loaded: bool,
     pub url: String,
     pub bearer_token: Option<String>,
+}
+
+fn classify_mcp_endpoint(url: &str) -> (&'static str, &'static str, bool) {
+    let lower = url.trim_end_matches('/').to_ascii_lowercase();
+    if lower.ends_with("/memory") {
+        (
+            "magpie-memory",
+            "Cross-agent persistent memory (`memory_search`, `memory_save`, `memory_forget`, `memory_context`)",
+            true,
+        )
+    } else if lower.ends_with("/web-search") {
+        (
+            "magpie-web-search",
+            "Live web search and URL fetching (`web_search`, `web_fetch`)",
+            false,
+        )
+    } else if lower.ends_with("/image") {
+        (
+            "magpie-image",
+            "Image and video generation (`generate_image`, `generate_video`, `generation_result`)",
+            false,
+        )
+    } else if lower.ends_with("/mcp") {
+        (
+            "sidnorez-discord-control",
+            "Discord server/channel/user management, DMs, localhost previews, and scheduled automations",
+            false,
+        )
+    } else {
+        ("custom-mcp", "External Streamable HTTP MCP server", true)
+    }
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
 }
 
 /// Custom `HttpClientExt` transport that attaches Magpie caller metadata headers
@@ -206,6 +253,7 @@ pub struct RigNativeBackend {
     dashboard_events: Option<broadcast::Sender<DashboardEvent>>,
     decision: Option<crate::decision::DecisionClient>,
     mcp_endpoints: Vec<McpEndpointConfig>,
+    enabled_mcp_by_channel: Arc<Mutex<HashMap<u64, HashSet<String>>>>,
     active_cancellations: Arc<Mutex<HashMap<u64, CancellationToken>>>,
 }
 
@@ -222,6 +270,7 @@ impl RigNativeBackend {
             dashboard_events: None,
             decision: None,
             mcp_endpoints: Vec::new(),
+            enabled_mcp_by_channel: Arc::new(Mutex::new(HashMap::new())),
             active_cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -268,8 +317,13 @@ impl RigNativeBackend {
         url: impl Into<String>,
         bearer_token: Option<String>,
     ) -> Self {
+        let url_str = url.into();
+        let (name, description, always_loaded) = classify_mcp_endpoint(&url_str);
         self.mcp_endpoints.push(McpEndpointConfig {
-            url: url.into(),
+            name: name.to_string(),
+            description: description.to_string(),
+            always_loaded,
+            url: url_str,
             bearer_token,
         });
         self
@@ -305,17 +359,28 @@ impl RigNativeBackend {
         })
     }
 
-    async fn load_rig_history(&self, session: &SessionData) -> BotResult<Vec<Message>> {
+    async fn resolve_context_window(&self, model_id: &str) -> usize {
+        if let Ok(models) = self.magpie.list_models().await {
+            if let Some(m) = models.into_iter().find(|m| m.id == model_id) {
+                if let Some(w) = m.context_window.filter(|w| *w >= 4_096) {
+                    return w as usize;
+                }
+            }
+        }
+        DEFAULT_CONTEXT_WINDOW_TOKENS
+    }
+
+    async fn fetch_session_records(&self, session: &SessionData) -> BotResult<Vec<MessageRecord>> {
         let mut records = self
             .db
-            .get_chat_history(&session.chat_id, MAX_HISTORY_TURNS)
+            .get_chat_history(&session.chat_id, MAX_HISTORY_FETCH)
             .await?;
 
         if records.is_empty() {
             if let Some(ref parent_chat_id) = session.parent_chat_id {
                 records = self
                     .db
-                    .get_chat_history(parent_chat_id, MAX_HISTORY_TURNS)
+                    .get_chat_history(parent_chat_id, MAX_HISTORY_FETCH)
                     .await?;
             }
         }
@@ -323,26 +388,279 @@ impl RigNativeBackend {
         if records.is_empty() && session.origin == SessionOrigin::Tag {
             records = self
                 .db
-                .get_channel_history(session.channel_id, MAX_HISTORY_TURNS, 0)
+                .get_channel_history(session.channel_id, MAX_HISTORY_FETCH, 0)
                 .await?;
         }
+        Ok(records)
+    }
+
+    fn slice_after_latest_summary(
+        records: &[MessageRecord],
+    ) -> (Option<&MessageRecord>, Vec<&MessageRecord>) {
+        let latest_summary = records.iter().rev().find(|r| r.role == "summary");
+        let cutoff_id = latest_summary
+            .and_then(|s| s.tool_calls_json.as_deref())
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|v| v.get("compacted_up_to_id").and_then(|n| n.as_i64()))
+            .or_else(|| latest_summary.map(|s| s.id))
+            .unwrap_or(0);
+        let tail: Vec<&MessageRecord> = records
+            .iter()
+            .filter(|r| r.role != "summary" && r.id > cutoff_id)
+            .collect();
+        (latest_summary, tail)
+    }
+
+    fn record_to_rig_message(rec: &MessageRecord) -> Option<Message> {
+        let content = rec.content.trim();
+        if content.is_empty() {
+            return None;
+        }
+        match rec.role.as_str() {
+            "summary" => Some(Message::user(format!(
+                "[Compacted Conversation Summary]\n{}",
+                content
+            ))),
+            "assistant" => Some(Message::assistant(content)),
+            "user" => {
+                let text = match rec.author_name.as_deref().filter(|s| !s.is_empty()) {
+                    Some(author) => format!("[{}]: {}", author, content),
+                    None => content.to_string(),
+                };
+                Some(Message::user(text))
+            }
+            _ => None,
+        }
+    }
+
+    async fn summarize_with_magpie(
+        &self,
+        model_id: &str,
+        transcript: &str,
+        focus: Option<&str>,
+    ) -> BotResult<String> {
+        let fast_model = if let Ok(models) = self.magpie.list_models().await {
+            models
+                .iter()
+                .find(|m| {
+                    let id = m.id.to_ascii_lowercase();
+                    id.contains("flash") || id.contains("mini") || id.contains("haiku")
+                })
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| model_id.to_string())
+        } else {
+            model_id.to_string()
+        };
+
+        let focus_note = focus
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|f| format!("\nPrioritize preserving details relevant to: {f}"))
+            .unwrap_or_default();
+        let system_prompt = format!(
+            "Summarize this conversation history concisely for an engineering assistant continuing the session. \
+             Preserve key decisions, file paths, user preferences, active tasks, and unresolved questions. \
+             Use crisp bullet points under 600 words.{focus_note}"
+        );
+
+        let url = format!(
+            "{}/chat/completions",
+            self.magpie.base_url().trim_end_matches('/')
+        );
+        let mut req = reqwest::Client::new()
+            .post(url)
+            .timeout(Duration::from_secs(45))
+            .json(&serde_json::json!({
+                "model": fast_model,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": transcript }
+                ],
+                "temperature": 0.2,
+                "max_tokens": 1000
+            }));
+        if let Some(key) = self.magpie.api_key() {
+            req = req.bearer_auth(key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BotError::Rig(format!("Compaction request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(BotError::Rig(format!(
+                "Compaction returned HTTP {status}: {body}"
+            )));
+        }
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| BotError::Rig(format!("Compaction JSON decode failed: {e}")))?;
+        let summary = json["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BotError::Rig("Compaction returned empty summary".to_string()))?;
+        Ok(summary.to_string())
+    }
+
+    async fn compact_records_internal(
+        &self,
+        session: &SessionData,
+        model_id: &str,
+        records: &[MessageRecord],
+        focus: Option<&str>,
+    ) -> BotResult<CompactionResult> {
+        let (prev_summary, tail) = Self::slice_after_latest_summary(records);
+        let tokens_before: usize = prev_summary
+            .map(|s| estimate_tokens(&s.content))
+            .unwrap_or(0)
+            + tail
+                .iter()
+                .map(|r| estimate_tokens(&r.content))
+                .sum::<usize>();
+
+        if tail.len() <= 2 {
+            return Ok(CompactionResult {
+                messages_compacted: 0,
+                tokens_before,
+                tokens_after: tokens_before,
+                summary_preview: "Conversation is already compact.".to_string(),
+            });
+        }
+
+        // Keep the newest messages up to COMPACTION_KEEP_RECENT_TOKENS (at least 2 messages).
+        let mut kept_tokens = 0usize;
+        let mut split_idx = tail.len().saturating_sub(2);
+        for (idx, rec) in tail.iter().enumerate().rev() {
+            let t = estimate_tokens(&rec.content);
+            if tail.len() - idx > 2 && kept_tokens + t > COMPACTION_KEEP_RECENT_TOKENS {
+                split_idx = idx + 1;
+                break;
+            }
+            kept_tokens += t;
+            if idx == 0 {
+                split_idx = 0;
+            }
+        }
+        if split_idx == 0 {
+            split_idx = tail.len().saturating_sub(2).max(1);
+        }
+
+        let older = &tail[..split_idx];
+        if older.is_empty() {
+            return Ok(CompactionResult {
+                messages_compacted: 0,
+                tokens_before,
+                tokens_after: tokens_before,
+                summary_preview: "Nothing older to compact.".to_string(),
+            });
+        }
+
+        let cutoff_id = older.last().map(|r| r.id).unwrap_or(0);
+        let mut transcript = String::new();
+        if let Some(prev) = prev_summary {
+            transcript.push_str("[Previous Summary]\n");
+            transcript.push_str(&prev.content);
+            transcript.push_str("\n\n");
+        }
+        for rec in older {
+            let who = rec.author_name.as_deref().unwrap_or(rec.role.as_str());
+            transcript.push_str(&format!("[{}]: {}\n", who, rec.content));
+        }
+
+        let summary_text = self
+            .summarize_with_magpie(model_id, &transcript, focus)
+            .await?;
+        let meta = serde_json::json!({ "compacted_up_to_id": cutoff_id }).to_string();
+        self.db
+            .append_message(NewMessage {
+                channel_id: session.channel_id,
+                chat_id: &session.chat_id,
+                role: "summary",
+                author_name: Some("compactor"),
+                content: &summary_text,
+                reasoning: None,
+                tool_calls_json: Some(&meta),
+                attachments_json: None,
+                discord_message_id: None,
+                created_at: None,
+            })
+            .await?;
+
+        let tokens_after = estimate_tokens(&summary_text) + kept_tokens;
+        let preview: String = summary_text.chars().take(400).collect();
+        Ok(CompactionResult {
+            messages_compacted: older.len(),
+            tokens_before,
+            tokens_after,
+            summary_preview: preview,
+        })
+    }
+
+    async fn load_rig_history_with_budget(
+        &self,
+        session: &SessionData,
+        model_id: &str,
+        preamble_tokens: usize,
+        prompt_tokens: usize,
+    ) -> BotResult<Vec<Message>> {
+        let mut records = self.fetch_session_records(session).await?;
+        let context_window = self.resolve_context_window(model_id).await;
+        let threshold = ((context_window as f64) * COMPACTION_TRIGGER_RATIO) as usize;
+
+        let (summary_opt, tail) = Self::slice_after_latest_summary(&records);
+        let history_tokens: usize = summary_opt
+            .map(|s| estimate_tokens(&s.content))
+            .unwrap_or(0)
+            + tail
+                .iter()
+                .map(|r| estimate_tokens(&r.content))
+                .sum::<usize>();
+        let total = preamble_tokens + history_tokens + prompt_tokens;
+
+        if total >= threshold && tail.len() > 4 {
+            if let Err(e) = self
+                .compact_records_internal(session, model_id, &records, None)
+                .await
+            {
+                warn!("Auto-compaction failed (falling back to truncation): {}", e);
+            } else if let Ok(refreshed) = self.fetch_session_records(session).await {
+                records = refreshed;
+            }
+        }
+
+        let (summary_opt, tail) = Self::slice_after_latest_summary(&records);
+        let budget_for_history =
+            context_window.saturating_sub(preamble_tokens + prompt_tokens + 4_096);
+        let summary_tokens = summary_opt
+            .map(|s| estimate_tokens(&s.content))
+            .unwrap_or(0);
+        let mut remaining = budget_for_history.saturating_sub(summary_tokens);
+
+        let mut kept_tail: Vec<&MessageRecord> = Vec::new();
+        for (idx, rec) in tail.iter().enumerate().rev() {
+            let t = estimate_tokens(&rec.content);
+            // Always keep at least the latest turn; otherwise truncate oldest-first.
+            if idx + 1 == tail.len() || t <= remaining {
+                remaining = remaining.saturating_sub(t);
+                kept_tail.push(rec);
+            } else {
+                break;
+            }
+        }
+        kept_tail.reverse();
 
         let mut out = Vec::new();
-        for rec in records {
-            let content = rec.content.trim();
-            if content.is_empty() {
-                continue;
+        if let Some(summary) = summary_opt {
+            if let Some(msg) = Self::record_to_rig_message(summary) {
+                out.push(msg);
             }
-            match rec.role.as_str() {
-                "assistant" => out.push(Message::assistant(content)),
-                "user" => {
-                    let text = match rec.author_name.as_deref().filter(|s| !s.is_empty()) {
-                        Some(author) => format!("[{}]: {}", author, content),
-                        None => content.to_string(),
-                    };
-                    out.push(Message::user(text));
-                }
-                _ => {}
+        }
+        for rec in kept_tail {
+            if let Some(msg) = Self::record_to_rig_message(rec) {
+                out.push(msg);
             }
         }
         Ok(out)
@@ -364,7 +682,7 @@ impl RigNativeBackend {
         };
         let base_prompt = if has_workspace {
             format!(
-                "You are Sidnorez, a native Rust AI engineering assistant running inside Discord.\n\
+                "You are Sidnorez, an engineering assistant running inside Discord as a bot.\n\
                  Workspace directory: {}\n\
                  Session ID: {}\n\
                  {}\n\
@@ -372,7 +690,6 @@ impl RigNativeBackend {
                  - Use read_file, list_dir, and grep to inspect the workspace before making assumptions.\n\
                  - write_file, edit_file, copy_file, delete_file, workspace_organise, and shell_exec respect the channel's `/permissions` mode (ask, auto_allow, or yolo); keep arguments accurate and concise.\n\
                  - NEVER simulate, fabricate, or pretend to execute file edits, web searches, or Discord actions in plain text. Always invoke the actual tools.\n\
-                 - NEVER output internal thinking/scratchpad lines prefixed with `-#` in your visible reply.\n\
                  - When tagging/pinging any Discord user, write `<@USER_ID>` (look up unknown names with `discord_find_user`).\n\
                  - Format tabular data as clean Discord bullet cards (e.g. `> **Item**\\n> • Key: Value`).",
                 workspace_root.display(),
@@ -381,7 +698,7 @@ impl RigNativeBackend {
             )
         } else {
             format!(
-                "You are Sidnorez, a helpful AI assistant running inside Discord.\n\
+                "You are Sidnorez, a helpful AI assistant running inside Discord as a bot.\n\
                  Session ID: {}\n\
                  {}\n\
                  Guidelines:\n\
@@ -396,16 +713,17 @@ impl RigNativeBackend {
         let mut sections = vec![base_prompt];
 
         sections.push(
-            "## Connected MCP Tools You Always Have Access To\n\
-             You MUST remember you already have these live MCP servers loaded unless a tool call itself errors:\n\
-             - **magpie-web-search**: `web_search` (live internet/GitHub lookup), `web_fetch` (read any web page by URL).\n\
-             - **magpie-image**: `generate_image`, `generate_video`, `generation_result`.\n\
+            "## Native & On-Demand Tools\n\
+             Always loaded:\n\
+             - `manual`: Search Sidnorez's own documentation (`AGENTS.md`, `README.md`, `GEMINI.md`, `changes.md`) before guessing how commands/features work.\n\
+             - `search_history`: Full-text search (`messages_fts`) across ALL past Discord channels/sessions/threads.\n\
+             - `send_file`: Upload a local file (< 20 MiB) directly to the current Discord channel.\n\
              - **magpie-memory**: `memory_search`, `memory_save`, `memory_forget`, `memory_context` (cross-agent persistent memory).\n\
-             - **sidnorez-discord-control**:\n\
-               • Self-identity: `discord_update_bot_profile` (change YOUR avatar/PFP from a local path or URL and/or global username), `discord_update_bot_nickname` (change YOUR nickname in a guild).\n\
-               • Member & channel lookup: `discord_find_user` (fuzzy search members by name/nick), `discord_update_member_nickname` (change another member's nickname), `discord_list_members`, `discord_get_server_overview`, `discord_get_channel_info`, `discord_list_channels`, `discord_list_threads`.\n\
-               • Messaging & DMs: `discord_send_message` (supports `<20MB` attachments & replies), `discord_send_file`, `discord_send_dm`, `discord_read_channel_messages`, `discord_read_dm_messages`, `discord_list_dm_contacts`, reactions, pins, edit/delete.\n\
-               • Apps & Automations: `discord_open_localhost_preview` (open a VM localhost port in Discord Activity), `discord_create_automation`, `discord_list_automations`, `discord_cancel_automation`, `discord_create_scheduled_event`, `discord_list_scheduled_events`, `skills_list`, `skill_load`."
+             \n\
+             On-demand MCP servers (call `use_server(server=\"...\")` to load their tools when needed):\n\
+             - `magpie-web-search`: Live `web_search` and `web_fetch`.\n\
+             - `magpie-image`: `generate_image`, `generate_video`, `generation_result`.\n\
+             - `sidnorez-discord-control`: Discord guild/channel/member tools (`discord_find_user`, `discord_update_member_nickname`, `discord_update_bot_profile`, `discord_send_dm`, `discord_open_localhost_preview`, `discord_create_automation`, etc.)."
                 .to_string(),
         );
 
@@ -459,17 +777,21 @@ impl RigNativeBackend {
                     .map(|(name, _)| name)
                     .collect();
 
-                let lines: Vec<String> = skills
-                    .into_iter()
-                    .filter(|s| !disabled.contains(&s.name))
-                    .map(|s| {
-                        if s.description.trim().is_empty() {
-                            format!("- `{}`", s.name)
-                        } else {
-                            format!("- `{}`: {}", s.name, s.description.trim())
-                        }
-                    })
-                    .collect();
+                let mut lines = Vec::new();
+                let mut skill_tokens = 0usize;
+                for s in skills.into_iter().filter(|s| !disabled.contains(&s.name)) {
+                    let line = if s.description.trim().is_empty() {
+                        format!("- `{}`", s.name)
+                    } else {
+                        format!("- `{}`: {}", s.name, s.description.trim())
+                    };
+                    let t = estimate_tokens(&line);
+                    if skill_tokens + t > MAX_SKILLS_PREAMBLE_TOKENS {
+                        break;
+                    }
+                    skill_tokens += t;
+                    lines.push(line);
+                }
 
                 if !lines.is_empty() {
                     sections.push(format!(
@@ -483,7 +805,29 @@ impl RigNativeBackend {
         sections.join("\n\n")
     }
 
-    async fn connect_mcp_tools(&self) -> Vec<rig_core::tool::DynamicTool> {
+    fn available_optional_mcp_servers(&self) -> Vec<AvailableMcpServer> {
+        self.mcp_endpoints
+            .iter()
+            .filter(|e| !e.always_loaded)
+            .map(|e| AvailableMcpServer {
+                name: e.name.clone(),
+                description: e.description.clone(),
+            })
+            .collect()
+    }
+
+    fn enabled_mcp_snapshot(&self, channel_id: u64) -> HashSet<String> {
+        self.enabled_mcp_by_channel
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&channel_id).cloned())
+            .unwrap_or_default()
+    }
+
+    async fn connect_mcp_tools_for_channel(
+        &self,
+        channel_id: u64,
+    ) -> (Vec<rig_core::tool::DynamicTool>, HashSet<String>) {
         const NATIVE_TOOL_NAMES: &[&str] = &[
             "read_file",
             "list_dir",
@@ -492,12 +836,20 @@ impl RigNativeBackend {
             "edit_file",
             "copy_file",
             "delete_file",
+            "send_file",
             "workspace_organise",
             "shell_exec",
             "skill_read",
+            "manual",
+            "search_history",
+            "use_server",
         ];
+        let enabled_optional = self.enabled_mcp_snapshot(channel_id);
         let mut dynamic_tools = Vec::new();
         for endpoint in &self.mcp_endpoints {
+            if !endpoint.always_loaded && !enabled_optional.contains(&endpoint.name) {
+                continue;
+            }
             match connect_streamable_http_mcp(endpoint).await {
                 Ok(conn) => match conn.tools().await {
                     Ok(mcp_tools) => {
@@ -542,7 +894,307 @@ impl RigNativeBackend {
                 }
             }
         }
-        dynamic_tools
+        (dynamic_tools, enabled_optional)
+    }
+
+    async fn execute_turn_internal(
+        &self,
+        session: &SessionData,
+        prompt: &str,
+        event_tx: mpsc::Sender<AgentEvent>,
+        scoped_read_only: Option<bool>,
+    ) -> BotResult<AgentTurnOutput> {
+        let is_scoped = scoped_read_only.is_some();
+        let read_only_only = scoped_read_only.unwrap_or(false);
+
+        let cancel_token = CancellationToken::new();
+        let _guard = if !is_scoped {
+            let mut guard = self
+                .active_cancellations
+                .lock()
+                .map_err(|e| BotError::Rig(format!("Cancellation lock poisoned: {}", e)))?;
+            if let Some(prev) = guard.insert(session.channel_id, cancel_token.clone()) {
+                prev.cancel();
+            }
+            Some(CancellationGuard {
+                map: Arc::clone(&self.active_cancellations),
+                channel_id: session.channel_id,
+                token: cancel_token.clone(),
+            })
+        } else {
+            None
+        };
+
+        let model_id = self.resolve_model_id(session).await?;
+        let has_workspace =
+            session.origin == SessionOrigin::Spawn || !session.project_dir.trim().is_empty();
+        let workspace_root = if session.project_dir.trim().is_empty() {
+            std::env::current_dir()?
+        } else {
+            PathBuf::from(&session.project_dir)
+        };
+
+        let headers = self.magpie.caller_headers(
+            has_workspace
+                .then(|| workspace_root.to_string_lossy().into_owned())
+                .as_deref(),
+            Some(&session.chat_id),
+            session.effort.as_deref(),
+        );
+        let transport = MagpieHttpTransport::new(headers);
+        let openai = OpenAIConfig::new(self.magpie.api_key().unwrap_or("magpie-local"))
+            .with_base_url(self.magpie.base_url())
+            .with_route(Route::Chat)
+            .connect(transport);
+
+        let preamble = self
+            .build_system_preamble(session, prompt, &workspace_root, has_workspace)
+            .await;
+        let preamble_tokens = estimate_tokens(&preamble);
+
+        let mut history = if is_scoped {
+            // Scoped subagent inherits parent session summary (if any) rather than full history.
+            let records = self
+                .fetch_session_records(session)
+                .await
+                .unwrap_or_default();
+            let (summary_opt, _) = Self::slice_after_latest_summary(&records);
+            summary_opt
+                .and_then(Self::record_to_rig_message)
+                .into_iter()
+                .collect()
+        } else {
+            self.load_rig_history_with_budget(
+                session,
+                &model_id,
+                preamble_tokens,
+                estimate_tokens(prompt),
+            )
+            .await?
+        };
+
+        let mut tool_ctx =
+            ToolExecutionContext::new(&workspace_root, session.channel_id, self.db.clone())
+                .with_approval_timeout(self.approval_timeout);
+        if let Some(ref bridge) = self.bridge {
+            tool_ctx = tool_ctx.with_bridge(bridge.clone());
+        }
+        if let Some(ref http) = self.http {
+            tool_ctx = tool_ctx.with_http(Arc::clone(http));
+        }
+        if let Some(ref hook) = self.approval_hook {
+            tool_ctx = tool_ctx.with_approval_hook(Arc::clone(hook));
+        }
+        if let Some(ref tx) = self.dashboard_events {
+            tool_ctx = tool_ctx.with_dashboard_events(tx.clone());
+        }
+        if let Some(ref decision) = self.decision {
+            tool_ctx = tool_ctx.with_decision(decision.clone());
+        }
+
+        let optional_servers = self.available_optional_mcp_servers();
+        let mut reply_buf = String::new();
+        let mut reasoning_buf = String::new();
+        let mut tool_calls: Vec<RecordedToolCall> = Vec::new();
+        let mut pending_args: HashMap<String, String> = HashMap::new();
+        let mut current_prompt = prompt.to_string();
+
+        'reload: for reload_round in 0..3 {
+            let model = openai.completion(&model_id);
+            let mut builder = AgentBuilder::new(model)
+                .name(if is_scoped {
+                    "sidnorez-crab"
+                } else {
+                    "sidnorez-agent"
+                })
+                .preamble(preamble.clone())
+                .default_max_turns(DEFAULT_MAX_AGENT_TURNS);
+
+            if has_workspace {
+                builder = builder
+                    .tool(ReadFileTool::new(tool_ctx.clone()))
+                    .tool(ListDirTool::new(tool_ctx.clone()))
+                    .tool(GrepTool::new(tool_ctx.clone()));
+                if !read_only_only {
+                    builder = builder
+                        .tool(WriteFileTool::new(tool_ctx.clone()))
+                        .tool(EditFileTool::new(tool_ctx.clone()))
+                        .tool(CopyFileTool::new(tool_ctx.clone()))
+                        .tool(DeleteFileTool::new(tool_ctx.clone()))
+                        .tool(WorkspaceOrganiseTool::new(tool_ctx.clone()))
+                        .tool(ShellExecTool::new(tool_ctx.clone()));
+                }
+            }
+
+            builder = builder
+                .tool(SkillReadTool::new(tool_ctx.clone()))
+                .tool(ManualTool::new())
+                .tool(SearchHistoryTool::new(self.db.clone()))
+                .tool(UseServerTool::new(
+                    session.channel_id,
+                    optional_servers.clone(),
+                    Arc::clone(&self.enabled_mcp_by_channel),
+                ));
+            if !is_scoped {
+                builder = builder.tool(SendFileTool::new(tool_ctx.clone()));
+            }
+
+            let (mcp_tools, loaded_mcp_set) =
+                self.connect_mcp_tools_for_channel(session.channel_id).await;
+            if !mcp_tools.is_empty() {
+                builder = builder.dynamic_tools(mcp_tools);
+            }
+
+            let agent = builder.build();
+            let mut needs_mcp_reload = false;
+
+            'attempt: for attempt in 0..2 {
+                let mut stream: Pin<Box<_>> = agent
+                    .prompt(&current_prompt)
+                    .history(history.clone())
+                    .stream();
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            let _ = event_tx.send(AgentEvent::StatusNote("Interrupted".to_string())).await;
+                            return Err(BotError::Rig("Turn interrupted by user".to_string()));
+                        }
+                        maybe_item = stream.next() => {
+                            let Some(item_res) = maybe_item else {
+                                break 'attempt;
+                            };
+                            let item = match item_res {
+                                Ok(i) => i,
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let transient_decode = attempt == 0
+                                        && reply_buf.is_empty()
+                                        && tool_calls.is_empty()
+                                        && (msg.contains("error decoding response body")
+                                            || msg.contains("error reading a body from connection"));
+                                    if transient_decode {
+                                        warn!(
+                                            "Transient upstream decode error on attempt 1 ({}); retrying once in 600ms",
+                                            msg
+                                        );
+                                        reasoning_buf.clear();
+                                        tokio::time::sleep(Duration::from_millis(600)).await;
+                                        continue 'attempt;
+                                    }
+                                    return Err(BotError::Rig(format!("Rig agent error: {}", msg)));
+                                }
+                            };
+                            match item {
+                                MultiTurnStreamItem::StreamAssistantItem(Item::Event(ev)) => match ev {
+                                    StreamEvent::Text { text, .. } => {
+                                        if !text.is_empty() {
+                                            reply_buf.push_str(&text);
+                                            let _ = event_tx.send(AgentEvent::TextDelta(text)).await;
+                                        }
+                                    }
+                                    StreamEvent::Reasoning { text, .. } => {
+                                        if !text.is_empty() {
+                                            reasoning_buf.push_str(&text);
+                                            let _ = event_tx.send(AgentEvent::ReasoningDelta(text)).await;
+                                        }
+                                    }
+                                    StreamEvent::End {
+                                        content: AssistantContent::Text(t),
+                                        ..
+                                    } if reply_buf.is_empty() && !t.text.is_empty() => {
+                                        reply_buf.push_str(&t.text);
+                                        let _ = event_tx.send(AgentEvent::TextDelta(t.text)).await;
+                                    }
+                                    _ => {}
+                                },
+                                MultiTurnStreamItem::ToolExecutionStarted { tool_call } => {
+                                    let call_id = tool_call.id.to_string();
+                                    let name = tool_call.function.name.to_string();
+                                    let args_preview: String = serde_json::to_string(&tool_call.function.arguments)
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(200)
+                                        .collect();
+                                    pending_args.insert(call_id.clone(), args_preview.clone());
+                                    let _ = event_tx
+                                        .send(AgentEvent::ToolCallStarted {
+                                            call_id,
+                                            name,
+                                            args_preview,
+                                        })
+                                        .await;
+                                }
+                                MultiTurnStreamItem::ToolResult { tool_result } => {
+                                    if !reasoning_buf.is_empty() && !reasoning_buf.ends_with('\n') {
+                                        reasoning_buf.push_str("\n\n");
+                                    }
+                                    if !reply_buf.is_empty() && !reply_buf.ends_with('\n') {
+                                        reply_buf.push_str("\n\n");
+                                    }
+                                    let call_id = tool_result.call.to_string();
+                                    let name = tool_result.name.to_string();
+                                    let ok = !tool_result.is_error;
+                                    let summary = summarize_tool_result(&tool_result.content);
+                                    let args_preview = pending_args.remove(&call_id).unwrap_or_default();
+                                    tool_calls.push(RecordedToolCall {
+                                        call_id: call_id.clone(),
+                                        name: name.clone(),
+                                        args_preview,
+                                        ok,
+                                        summary: summary.clone(),
+                                    });
+                                    let is_use_server = name == "use_server";
+                                    let _ = event_tx
+                                        .send(AgentEvent::ToolCallFinished {
+                                            call_id,
+                                            name,
+                                            ok,
+                                            summary,
+                                        })
+                                        .await;
+                                    if is_use_server
+                                        && ok
+                                        && reload_round < 2
+                                        && self.enabled_mcp_snapshot(session.channel_id) != loaded_mcp_set
+                                    {
+                                        needs_mcp_reload = true;
+                                        break 'attempt;
+                                    }
+                                }
+                                MultiTurnStreamItem::FinalResponse(resp) => {
+                                    if reply_buf.is_empty() {
+                                        reply_buf = resp.output();
+                                    }
+                                    break 'attempt;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            if needs_mcp_reload {
+                history.push(Message::user(current_prompt.clone()));
+                history.push(Message::assistant(
+                    "Enabled the requested MCP server tools for this channel.",
+                ));
+                current_prompt = format!(
+                    "The requested MCP server tools are now loaded and active. Continue completing the original request:\n{}",
+                    prompt
+                );
+                continue 'reload;
+            }
+            break 'reload;
+        }
+
+        Ok(AgentTurnOutput {
+            reply: reply_buf,
+            reasoning: (!reasoning_buf.is_empty()).then_some(reasoning_buf),
+            tool_calls,
+        })
     }
 }
 
@@ -619,23 +1271,36 @@ impl AgentBackend for RigNativeBackend {
         prompt: &str,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> BotResult<AgentTurnOutput> {
-        let cancel_token = CancellationToken::new();
-        {
-            let mut guard = self
-                .active_cancellations
-                .lock()
-                .map_err(|e| BotError::Rig(format!("Cancellation lock poisoned: {}", e)))?;
-            if let Some(prev) = guard.insert(session.channel_id, cancel_token.clone()) {
-                prev.cancel();
-            }
-        }
-        let _guard = CancellationGuard {
-            map: Arc::clone(&self.active_cancellations),
-            channel_id: session.channel_id,
-            token: cancel_token.clone(),
-        };
+        self.execute_turn_internal(session, prompt, event_tx, None)
+            .await
+    }
 
+    async fn send_scoped_turn(
+        &self,
+        session: &SessionData,
+        prompt: &str,
+        read_only_only: bool,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> BotResult<AgentTurnOutput> {
+        self.execute_turn_internal(session, prompt, event_tx, Some(read_only_only))
+            .await
+    }
+
+    async fn compact_session(
+        &self,
+        session: &SessionData,
+        focus: Option<&str>,
+    ) -> BotResult<CompactionResult> {
         let model_id = self.resolve_model_id(session).await?;
+        let records = self.fetch_session_records(session).await?;
+        self.compact_records_internal(session, &model_id, &records, focus)
+            .await
+    }
+
+    async fn inspect_context(&self, session: &SessionData) -> BotResult<ContextStats> {
+        let model_id = self.resolve_model_id(session).await?;
+        let context_window = self.resolve_context_window(&model_id).await;
+        let threshold_tokens = ((context_window as f64) * COMPACTION_TRIGGER_RATIO) as usize;
         let has_workspace =
             session.origin == SessionOrigin::Spawn || !session.project_dir.trim().is_empty();
         let workspace_root = if session.project_dir.trim().is_empty() {
@@ -643,196 +1308,28 @@ impl AgentBackend for RigNativeBackend {
         } else {
             PathBuf::from(&session.project_dir)
         };
-
-        let headers = self.magpie.caller_headers(
-            has_workspace
-                .then(|| workspace_root.to_string_lossy().into_owned())
-                .as_deref(),
-            Some(&session.chat_id),
-            session.effort.as_deref(),
-        );
-        let transport = MagpieHttpTransport::new(headers);
-        let openai = OpenAIConfig::new(self.magpie.api_key().unwrap_or("magpie-local"))
-            .with_base_url(self.magpie.base_url())
-            .with_route(Route::Chat)
-            .connect(transport);
-        let model = openai.completion(&model_id);
-
-        let history = self.load_rig_history(session).await?;
         let preamble = self
-            .build_system_preamble(session, prompt, &workspace_root, has_workspace)
+            .build_system_preamble(session, "", &workspace_root, has_workspace)
             .await;
-
-        let mut tool_ctx =
-            ToolExecutionContext::new(&workspace_root, session.channel_id, self.db.clone())
-                .with_approval_timeout(self.approval_timeout);
-        if let Some(ref bridge) = self.bridge {
-            tool_ctx = tool_ctx.with_bridge(bridge.clone());
-        }
-        if let Some(ref http) = self.http {
-            tool_ctx = tool_ctx.with_http(Arc::clone(http));
-        }
-        if let Some(ref hook) = self.approval_hook {
-            tool_ctx = tool_ctx.with_approval_hook(Arc::clone(hook));
-        }
-        if let Some(ref tx) = self.dashboard_events {
-            tool_ctx = tool_ctx.with_dashboard_events(tx.clone());
-        }
-        if let Some(ref decision) = self.decision {
-            tool_ctx = tool_ctx.with_decision(decision.clone());
-        }
-
-        let mut builder = AgentBuilder::new(model)
-            .name("sidnorez-agent")
-            .preamble(preamble)
-            .default_max_turns(DEFAULT_MAX_AGENT_TURNS);
-
-        if has_workspace {
-            builder = builder
-                .tool(ReadFileTool::new(tool_ctx.clone()))
-                .tool(ListDirTool::new(tool_ctx.clone()))
-                .tool(GrepTool::new(tool_ctx.clone()))
-                .tool(WriteFileTool::new(tool_ctx.clone()))
-                .tool(EditFileTool::new(tool_ctx.clone()))
-                .tool(CopyFileTool::new(tool_ctx.clone()))
-                .tool(DeleteFileTool::new(tool_ctx.clone()))
-                .tool(WorkspaceOrganiseTool::new(tool_ctx.clone()))
-                .tool(ShellExecTool::new(tool_ctx.clone()));
-        }
-
-        builder = builder.tool(SkillReadTool::new(tool_ctx));
-
-        let mcp_tools = self.connect_mcp_tools().await;
-        if !mcp_tools.is_empty() {
-            builder = builder.dynamic_tools(mcp_tools);
-        }
-
-        let agent = builder.build();
-        let mut reply_buf = String::new();
-        let mut reasoning_buf = String::new();
-        let mut tool_calls: Vec<RecordedToolCall> = Vec::new();
-        let mut pending_args: HashMap<String, String> = HashMap::new();
-
-        'attempt: for attempt in 0..2 {
-            let mut stream: Pin<Box<_>> = agent.prompt(prompt).history(history.clone()).stream();
-
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => {
-                        let _ = event_tx.send(AgentEvent::StatusNote("Interrupted".to_string())).await;
-                        return Err(BotError::Rig("Turn interrupted by user".to_string()));
-                    }
-                    maybe_item = stream.next() => {
-                        let Some(item_res) = maybe_item else {
-                            break 'attempt;
-                        };
-                        let item = match item_res {
-                            Ok(i) => i,
-                            Err(e) => {
-                                let msg = e.to_string();
-                                let transient_decode = attempt == 0
-                                    && reply_buf.is_empty()
-                                    && tool_calls.is_empty()
-                                    && (msg.contains("error decoding response body")
-                                        || msg.contains("error reading a body from connection"));
-                                if transient_decode {
-                                    warn!(
-                                        "Transient upstream decode error on attempt 1 ({}); retrying once in 600ms",
-                                        msg
-                                    );
-                                    reasoning_buf.clear();
-                                    tokio::time::sleep(Duration::from_millis(600)).await;
-                                    continue 'attempt;
-                                }
-                                return Err(BotError::Rig(format!("Rig agent error: {}", msg)));
-                            }
-                        };
-                        match item {
-                            MultiTurnStreamItem::StreamAssistantItem(Item::Event(ev)) => match ev {
-                                StreamEvent::Text { text, .. } => {
-                                    if !text.is_empty() {
-                                        reply_buf.push_str(&text);
-                                        let _ = event_tx.send(AgentEvent::TextDelta(text)).await;
-                                    }
-                                }
-                                StreamEvent::Reasoning { text, .. } => {
-                                    if !text.is_empty() {
-                                        reasoning_buf.push_str(&text);
-                                        let _ = event_tx.send(AgentEvent::ReasoningDelta(text)).await;
-                                    }
-                                }
-                                StreamEvent::End {
-                                    content: AssistantContent::Text(t),
-                                    ..
-                                } if reply_buf.is_empty() && !t.text.is_empty() => {
-                                    reply_buf.push_str(&t.text);
-                                    let _ = event_tx.send(AgentEvent::TextDelta(t.text)).await;
-                                }
-                                _ => {}
-                            },
-                            MultiTurnStreamItem::ToolExecutionStarted { tool_call } => {
-                                let call_id = tool_call.id.to_string();
-                                let name = tool_call.function.name.to_string();
-                                let args_preview: String = serde_json::to_string(&tool_call.function.arguments)
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(200)
-                                    .collect();
-                                pending_args.insert(call_id.clone(), args_preview.clone());
-                                let _ = event_tx
-                                    .send(AgentEvent::ToolCallStarted {
-                                        call_id,
-                                        name,
-                                        args_preview,
-                                    })
-                                    .await;
-                            }
-                            MultiTurnStreamItem::ToolResult { tool_result } => {
-                                if !reasoning_buf.is_empty() && !reasoning_buf.ends_with('\n') {
-                                    reasoning_buf.push_str("\n\n");
-                                }
-                                if !reply_buf.is_empty() && !reply_buf.ends_with('\n') {
-                                    reply_buf.push_str("\n\n");
-                                }
-                                let call_id = tool_result.call.to_string();
-                                let name = tool_result.name.to_string();
-                                let ok = !tool_result.is_error;
-                                let summary = summarize_tool_result(&tool_result.content);
-                                let args_preview = pending_args.remove(&call_id).unwrap_or_default();
-                                tool_calls.push(RecordedToolCall {
-                                    call_id: call_id.clone(),
-                                    name: name.clone(),
-                                    args_preview,
-                                    ok,
-                                    summary: summary.clone(),
-                                });
-                                let _ = event_tx
-                                    .send(AgentEvent::ToolCallFinished {
-                                        call_id,
-                                        name,
-                                        ok,
-                                        summary,
-                                    })
-                                    .await;
-                            }
-                            MultiTurnStreamItem::FinalResponse(resp) => {
-                                if reply_buf.is_empty() {
-                                    reply_buf = resp.output();
-                                }
-                                break 'attempt;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(AgentTurnOutput {
-            reply: reply_buf,
-            reasoning: (!reasoning_buf.is_empty()).then_some(reasoning_buf),
-            tool_calls,
+        let preamble_tokens = estimate_tokens(&preamble);
+        let records = self.fetch_session_records(session).await?;
+        let (summary_opt, tail) = Self::slice_after_latest_summary(&records);
+        let history_tokens: usize = summary_opt
+            .map(|s| estimate_tokens(&s.content))
+            .unwrap_or(0)
+            + tail
+                .iter()
+                .map(|r| estimate_tokens(&r.content))
+                .sum::<usize>();
+        Ok(ContextStats {
+            model_id,
+            context_window,
+            threshold_tokens,
+            preamble_tokens,
+            history_tokens,
+            total_tokens: preamble_tokens + history_tokens,
+            history_messages: tail.len() + usize::from(summary_opt.is_some()),
+            has_summary: summary_opt.is_some(),
         })
     }
 

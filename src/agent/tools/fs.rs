@@ -893,6 +893,135 @@ impl Tool for DeleteFileTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// send_file (Discord attachment upload, < 20 MiB)
+// ---------------------------------------------------------------------------
+
+const MAX_SEND_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendFileArgs {
+    /// Path to the local file to upload to the current Discord channel (must be < 20 MiB).
+    pub path: String,
+    /// Optional short message or caption to send with the file.
+    pub message: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct SendFileTool {
+    ctx: ToolExecutionContext,
+}
+
+impl SendFileTool {
+    pub fn new(ctx: ToolExecutionContext) -> Self {
+        Self { ctx }
+    }
+}
+
+impl Tool for SendFileTool {
+    const NAME: &'static str = "send_file";
+
+    type Error = rig_core::tool::ToolExecutionError;
+    type Args = SendFileArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Upload a local file (under 20 MiB) directly into the current Discord channel as an attachment."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        schema_for_args::<Self::Args>()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        read_only_annotations()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let http = self.ctx.http.as_ref().ok_or_else(|| {
+            WorkspaceToolError::Execution(
+                "Discord HTTP client is unavailable in this context".to_string(),
+            )
+        })?;
+
+        let resolved = match resolve_scoped_path(&self.ctx.workspace_root, &args.path, true) {
+            Ok(p) => p,
+            Err(err) => {
+                // Also allow files under /tmp for generated outputs/plots.
+                let candidate = Path::new(args.path.trim());
+                if candidate.is_absolute() && candidate.starts_with("/tmp") {
+                    tokio::fs::canonicalize(candidate).await.map_err(|e| {
+                        WorkspaceToolError::InvalidPath(format!(
+                            "Cannot access `{}`: {e}",
+                            args.path
+                        ))
+                    })?
+                } else {
+                    return Err(err.into());
+                }
+            }
+        };
+
+        let meta = tokio::fs::metadata(&resolved).await.map_err(|e| {
+            WorkspaceToolError::Execution(format!("Failed to stat `{}`: {e}", resolved.display()))
+        })?;
+        if meta.is_dir() {
+            return Err(WorkspaceToolError::InvalidPath(format!(
+                "`{}` is a directory, not a file",
+                args.path
+            ))
+            .into());
+        }
+        let size = meta.len();
+        if size > MAX_SEND_FILE_BYTES {
+            return Err(WorkspaceToolError::InvalidPath(format!(
+                "File `{}` is {} bytes, which exceeds the 20 MiB Discord upload limit ({} bytes)",
+                args.path, size, MAX_SEND_FILE_BYTES
+            ))
+            .into());
+        }
+
+        let attachment = serenity::all::CreateAttachment::path(&resolved)
+            .await
+            .map_err(|e| {
+                WorkspaceToolError::Execution(format!(
+                    "Failed to prepare attachment `{}`: {e}",
+                    resolved.display()
+                ))
+            })?;
+
+        let mut msg = serenity::all::CreateMessage::new().add_file(attachment);
+        if let Some(caption) = args
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clipped: String = caption.chars().take(1950).collect();
+            msg = msg.content(clipped);
+        }
+
+        serenity::model::id::ChannelId::new(self.ctx.channel_id)
+            .send_message(http, msg)
+            .await
+            .map_err(|e| {
+                WorkspaceToolError::Execution(format!("Failed to upload file to Discord: {e}"))
+            })?;
+
+        Ok(format!(
+            "Uploaded `{}` ({} bytes) to Discord channel <#{}>.",
+            resolved.display(),
+            size,
+            self.ctx.channel_id
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
