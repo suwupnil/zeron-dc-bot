@@ -46,25 +46,31 @@ async function verifyDiscordSignature(request, rawBodyBuffer, publicKeyHex) {
     const encoder = new TextEncoder();
     const timestampBytes = encoder.encode(timestamp);
 
-    let payloadBytes;
+    const candidates = [];
     if (proxyPayload) {
+      // Normalize base64url -> standard base64 before atob
+      const stdB64 = proxyPayload.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = stdB64 + "=".repeat((4 - (stdB64.length % 4)) % 4);
       try {
-        const bin = atob(proxyPayload);
-        payloadBytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-      } catch (_) {
-        payloadBytes = encoder.encode(proxyPayload);
-      }
+        const bin = atob(padded);
+        candidates.push(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+      } catch (_) {}
+      candidates.push(encoder.encode(proxyPayload));
     } else if (rawBodyBuffer && rawBodyBuffer.byteLength > 0) {
-      payloadBytes = new Uint8Array(rawBodyBuffer);
+      candidates.push(new Uint8Array(rawBodyBuffer));
     } else {
-      payloadBytes = new Uint8Array(0);
+      candidates.push(new Uint8Array(0));
     }
 
-    const merged = new Uint8Array(timestampBytes.length + payloadBytes.length);
-    merged.set(timestampBytes, 0);
-    merged.set(payloadBytes, timestampBytes.length);
-
-    return await crypto.subtle.verify({ name: "Ed25519" }, cryptoKey, sigBytes, merged);
+    for (const payloadBytes of candidates) {
+      const merged = new Uint8Array(timestampBytes.length + payloadBytes.length);
+      merged.set(timestampBytes, 0);
+      merged.set(payloadBytes, timestampBytes.length);
+      if (await crypto.subtle.verify({ name: "Ed25519" }, cryptoKey, sigBytes, merged)) {
+        return true;
+      }
+    }
+    return false;
   } catch (_) {
     return false;
   }
