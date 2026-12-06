@@ -22,6 +22,21 @@ function hexToBytes(hex) {
   return bytes;
 }
 
+function decodeSignatureBytes(sig) {
+  const clean = (sig || "").trim();
+  if (/^[0-9a-fA-F]{128}$/.test(clean)) {
+    return hexToBytes(clean);
+  }
+  const stdB64 = clean.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = stdB64 + "=".repeat((4 - (stdB64.length % 4)) % 4);
+  try {
+    const bin = atob(padded);
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  } catch (_) {
+    return new Uint8Array(0);
+  }
+}
+
 // Verify Ed25519 signatures (Discord Proxy Authentication or HTTP Interactions)
 async function verifyDiscordSignature(request, rawBodyBuffer, publicKeyHex) {
   const signature = request.headers.get("X-Signature-Ed25519");
@@ -32,7 +47,7 @@ async function verifyDiscordSignature(request, rawBodyBuffer, publicKeyHex) {
 
   try {
     const keyBytes = hexToBytes(publicKeyHex);
-    const sigBytes = hexToBytes(signature);
+    const sigBytes = decodeSignatureBytes(signature);
     if (keyBytes.length !== 32 || sigBytes.length !== 64) return false;
 
     const cryptoKey = await crypto.subtle.importKey(
@@ -488,21 +503,8 @@ export default {
     if (signature && env.DISCORD_PUBLIC_KEY) {
       const isVerified = await verifyDiscordSignature(request, rawBody, env.DISCORD_PUBLIC_KEY);
       if (!isVerified) {
-        const ts = request.headers.get("X-Signature-Timestamp");
-        const pp = request.headers.get("X-Discord-Proxy-Payload");
         return Response.json(
-          {
-            error: "Unauthorized: Invalid Discord cryptographic signature (Ed25519)",
-            debug: {
-              method: request.method,
-              hasTs: !!ts,
-              tsLen: ts ? ts.length : 0,
-              hasProxyPayload: !!pp,
-              proxyPayloadLen: pp ? pp.length : 0,
-              sigLen: signature.length,
-              pubKeyPrefix: env.DISCORD_PUBLIC_KEY.slice(0, 8),
-            },
-          },
+          { error: "Unauthorized: Invalid Discord cryptographic signature (Ed25519)" },
           {
             status: 401,
             headers: { "Cache-Control": "no-store" },
