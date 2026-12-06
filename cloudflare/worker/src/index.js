@@ -47,6 +47,11 @@ async function verifyDiscordSignature(request, rawBodyBuffer, publicKeyHex) {
     const timestampBytes = encoder.encode(timestamp);
 
     const candidates = [];
+    if (rawBodyBuffer && rawBodyBuffer.byteLength > 0) {
+      candidates.push(new Uint8Array(rawBodyBuffer));
+    } else {
+      candidates.push(new Uint8Array(0));
+    }
     if (proxyPayload) {
       // Normalize base64url -> standard base64 before atob
       const stdB64 = proxyPayload.replace(/-/g, "+").replace(/_/g, "/");
@@ -56,10 +61,6 @@ async function verifyDiscordSignature(request, rawBodyBuffer, publicKeyHex) {
         candidates.push(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
       } catch (_) {}
       candidates.push(encoder.encode(proxyPayload));
-    } else if (rawBodyBuffer && rawBodyBuffer.byteLength > 0) {
-      candidates.push(new Uint8Array(rawBodyBuffer));
-    } else {
-      candidates.push(new Uint8Array(0));
     }
 
     for (const payloadBytes of candidates) {
@@ -487,8 +488,21 @@ export default {
     if (signature && env.DISCORD_PUBLIC_KEY) {
       const isVerified = await verifyDiscordSignature(request, rawBody, env.DISCORD_PUBLIC_KEY);
       if (!isVerified) {
+        const ts = request.headers.get("X-Signature-Timestamp");
+        const pp = request.headers.get("X-Discord-Proxy-Payload");
         return Response.json(
-          { error: "Unauthorized: Invalid Discord cryptographic signature (Ed25519)" },
+          {
+            error: "Unauthorized: Invalid Discord cryptographic signature (Ed25519)",
+            debug: {
+              method: request.method,
+              hasTs: !!ts,
+              tsLen: ts ? ts.length : 0,
+              hasProxyPayload: !!pp,
+              proxyPayloadLen: pp ? pp.length : 0,
+              sigLen: signature.length,
+              pubKeyPrefix: env.DISCORD_PUBLIC_KEY.slice(0, 8),
+            },
+          },
           {
             status: 401,
             headers: { "Cache-Control": "no-store" },
