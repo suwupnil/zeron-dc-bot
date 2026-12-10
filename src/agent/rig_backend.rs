@@ -51,14 +51,35 @@ const MAX_SKILLS_CONTEXT: u32 = 100;
 const MAX_SKILLS_PREAMBLE_TOKENS: usize = 4_000;
 const DEFAULT_MAX_AGENT_TURNS: usize = 9999;
 
-/// Optional external Streamable HTTP MCP server endpoint for `rig-rmcp`.
+/// Transport details for an external MCP server (`rig-rmcp`).
+#[derive(Debug, Clone)]
+pub enum McpTransportKind {
+    StreamableHttp {
+        url: String,
+        bearer_token: Option<String>,
+    },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+    },
+}
+
+/// Optional external MCP server endpoint for `rig-rmcp`.
 #[derive(Debug, Clone)]
 pub struct McpEndpointConfig {
     pub name: String,
     pub description: String,
     pub always_loaded: bool,
-    pub url: String,
-    pub bearer_token: Option<String>,
+    pub transport: McpTransportKind,
+}
+
+impl McpEndpointConfig {
+    pub fn display_target(&self) -> String {
+        match &self.transport {
+            McpTransportKind::StreamableHttp { url, .. } => url.clone(),
+            McpTransportKind::Stdio { command, args } => format!("{} {}", command, args.join(" ")),
+        }
+    }
 }
 
 fn classify_mcp_endpoint(url: &str) -> (&'static str, &'static str, bool) {
@@ -252,6 +273,7 @@ pub struct RigNativeBackend {
     approval_hook: Option<Arc<dyn ApprovalHook>>,
     dashboard_events: Option<broadcast::Sender<DashboardEvent>>,
     decision: Option<crate::decision::DecisionClient>,
+    browser: Option<crate::browser::BrowserManager>,
     mcp_endpoints: Vec<McpEndpointConfig>,
     enabled_mcp_by_channel: Arc<Mutex<HashMap<u64, HashSet<String>>>>,
     active_cancellations: Arc<Mutex<HashMap<u64, CancellationToken>>>,
@@ -269,6 +291,7 @@ impl RigNativeBackend {
             approval_hook: None,
             dashboard_events: None,
             decision: None,
+            browser: None,
             mcp_endpoints: Vec::new(),
             enabled_mcp_by_channel: Arc::new(Mutex::new(HashMap::new())),
             active_cancellations: Arc::new(Mutex::new(HashMap::new())),
@@ -312,6 +335,11 @@ impl RigNativeBackend {
         self
     }
 
+    pub fn with_browser(mut self, browser: crate::browser::BrowserManager) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
     pub fn with_mcp_endpoint(
         mut self,
         url: impl Into<String>,
@@ -323,8 +351,30 @@ impl RigNativeBackend {
             name: name.to_string(),
             description: description.to_string(),
             always_loaded,
-            url: url_str,
-            bearer_token,
+            transport: McpTransportKind::StreamableHttp {
+                url: url_str,
+                bearer_token,
+            },
+        });
+        self
+    }
+
+    pub fn with_stdio_mcp_endpoint(
+        mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        always_loaded: bool,
+        command: impl Into<String>,
+        args: Vec<String>,
+    ) -> Self {
+        self.mcp_endpoints.push(McpEndpointConfig {
+            name: name.into(),
+            description: description.into(),
+            always_loaded,
+            transport: McpTransportKind::Stdio {
+                command: command.into(),
+                args,
+            },
         });
         self
     }
@@ -721,6 +771,7 @@ impl RigNativeBackend {
              - **magpie-memory**: `memory_search`, `memory_save`, `memory_forget`, `memory_context` (cross-agent persistent memory).\n\
              \n\
              On-demand MCP servers (call `use_server(server=\"...\")` to load their tools when needed):\n\
+             - `chrome-devtools`: Real Chromium web browser automation (`navigate_page`, `click`, `fill`, `take_screenshot`, `take_snapshot`, `evaluate_script`, `list_pages`, `new_page`, etc.) sharing the `/browser` tab session and persistent profile.\n\
              - `magpie-web-search`: Live `web_search` and `web_fetch`.\n\
              - `magpie-image`: `generate_image`, `generate_video`, `generation_result`.\n\
              - `sidnorez-discord-control`: Discord guild/channel/member tools (`discord_find_user`, `discord_update_member_nickname`, `discord_update_bot_profile`, `discord_send_dm`, `discord_open_localhost_preview`, `discord_create_automation`, etc.)."
@@ -850,7 +901,18 @@ impl RigNativeBackend {
             if !endpoint.always_loaded && !enabled_optional.contains(&endpoint.name) {
                 continue;
             }
-            match connect_streamable_http_mcp(endpoint).await {
+            if endpoint.name == "chrome-devtools" {
+                if let Some(ref browser) = self.browser {
+                    if let Err(e) = browser.ensure_started().await {
+                        warn!(
+                            "Failed to auto-start browser before connecting chrome-devtools MCP: {}",
+                            e
+                        );
+                    }
+                }
+            }
+            let target_desc = endpoint.display_target();
+            match connect_mcp_endpoint(endpoint).await {
                 Ok(conn) => match conn.tools().await {
                     Ok(mcp_tools) => {
                         let mut registered_names = Vec::new();
@@ -867,7 +929,7 @@ impl RigNativeBackend {
                                 Err(e) => {
                                     warn!(
                                         "Failed to convert MCP tool '{}' from '{}': {}",
-                                        tname, endpoint.url, e
+                                        tname, target_desc, e
                                     );
                                 }
                             }
@@ -875,22 +937,19 @@ impl RigNativeBackend {
                         tracing::info!(
                             "Loaded {} MCP tool(s) from '{}': {:?}",
                             registered_names.len(),
-                            endpoint.url,
+                            target_desc,
                             registered_names
                         );
                     }
                     Err(e) => {
                         warn!(
                             "Failed to list tools from MCP endpoint '{}': {}",
-                            endpoint.url, e
+                            target_desc, e
                         );
                     }
                 },
                 Err(e) => {
-                    warn!(
-                        "Failed to connect to MCP endpoint '{}': {}",
-                        endpoint.url, e
-                    );
+                    warn!("Failed to connect to MCP endpoint '{}': {}", target_desc, e);
                 }
             }
         }
@@ -1198,23 +1257,60 @@ impl RigNativeBackend {
     }
 }
 
-async fn connect_streamable_http_mcp(
+async fn connect_mcp_endpoint(
     endpoint: &McpEndpointConfig,
 ) -> Result<rig_rmcp::McpConnection, String> {
-    use rig_rmcp::rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-    use rig_rmcp::rmcp::transport::StreamableHttpClientTransport;
     use rig_rmcp::rmcp::ServiceExt;
+    match &endpoint.transport {
+        McpTransportKind::StreamableHttp { url, bearer_token } => {
+            use rig_rmcp::rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+            use rig_rmcp::rmcp::transport::StreamableHttpClientTransport;
 
-    let mut cfg = StreamableHttpClientTransportConfig::with_uri(endpoint.url.as_str());
-    if let Some(ref token) = endpoint.bearer_token {
-        cfg = cfg.auth_header(token.clone());
+            let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            if let Some(ref token) = bearer_token {
+                cfg = cfg.auth_header(token.clone());
+            }
+            let transport = StreamableHttpClientTransport::from_config(cfg);
+            let client = rig_rmcp::client_config("sidnorez", "2.0.0")
+                .serve(transport)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(rig_rmcp::McpConnection::new(client))
+        }
+        McpTransportKind::Stdio { command, args } => {
+            use rig_rmcp::rmcp::transport::TokioChildProcess;
+
+            let cmd = if command_exists_in_path(command) {
+                let mut c = tokio::process::Command::new(command);
+                c.args(args);
+                c
+            } else if command == "chrome-devtools-mcp" && command_exists_in_path("npx") {
+                let mut c = tokio::process::Command::new("npx");
+                c.arg("-y").arg("chrome-devtools-mcp@latest").args(args);
+                c
+            } else {
+                let mut c = tokio::process::Command::new(command);
+                c.args(args);
+                c
+            };
+            let transport = TokioChildProcess::new(cmd).map_err(|e| e.to_string())?;
+            let client = rig_rmcp::client_config("sidnorez", "2.0.0")
+                .serve(transport)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(rig_rmcp::McpConnection::new(client))
+        }
     }
-    let transport = StreamableHttpClientTransport::from_config(cfg);
-    let client = rig_rmcp::client_config("sidnorez", "2.0.0")
-        .serve(transport)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(rig_rmcp::McpConnection::new(client))
+}
+
+fn command_exists_in_path(bin: &str) -> bool {
+    if std::path::Path::new(bin).is_file() {
+        return true;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|d| d.join(bin).is_file())
 }
 
 #[async_trait::async_trait]

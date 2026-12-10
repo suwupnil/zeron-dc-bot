@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod bridge;
+pub mod browser;
 pub mod config;
 pub mod dashboard;
 pub mod db;

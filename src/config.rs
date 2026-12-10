@@ -43,6 +43,11 @@ pub struct Config {
     pub approval_timeout_secs: u64,
     pub github_token: Option<String>,
     pub github_repo: Option<String>,
+    pub browser_cdp_port: u16,
+    pub browser_ui_port: u16,
+    pub browser_profile_dir: PathBuf,
+    pub browser_bin: Option<String>,
+    pub chrome_devtools_mcp_cmd: String,
 }
 
 impl Default for Config {
@@ -88,6 +93,11 @@ impl Default for Config {
             approval_timeout_secs: 300,
             github_token: None,
             github_repo: None,
+            browser_cdp_port: 9222,
+            browser_ui_port: 7692,
+            browser_profile_dir: PathBuf::from("./browser_profile"),
+            browser_bin: None,
+            chrome_devtools_mcp_cmd: "chrome-devtools-mcp".to_string(),
         }
     }
 }
@@ -267,6 +277,29 @@ impl Config {
         let github_repo =
             non_empty_env("GITHUB_REPO").or_else(|| discover_github_repo(&default_project_dir));
 
+        let browser_cdp_port = std::env::var("BROWSER_CDP_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|p| *p >= 1024)
+            .unwrap_or(9222);
+
+        let browser_ui_port = std::env::var("BROWSER_UI_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|p| *p >= 1024)
+            .unwrap_or(7692);
+
+        let browser_profile_dir = non_empty_env("BROWSER_PROFILE_DIR")
+            .map(|s| {
+                let expanded = shellexpand::tilde(&s);
+                PathBuf::from(expanded.as_ref())
+            })
+            .unwrap_or_else(|| PathBuf::from("./browser_profile"));
+
+        let browser_bin = non_empty_env("BROWSER_BIN");
+        let chrome_devtools_mcp_cmd = non_empty_env("CHROME_DEVTOOLS_MCP_CMD")
+            .unwrap_or_else(|| "chrome-devtools-mcp".to_string());
+
         Ok(Self {
             discord_token,
             application_id,
@@ -308,6 +341,11 @@ impl Config {
             approval_timeout_secs,
             github_token,
             github_repo,
+            browser_cdp_port,
+            browser_ui_port,
+            browser_profile_dir,
+            browser_bin,
+            chrome_devtools_mcp_cmd,
         })
     }
 }

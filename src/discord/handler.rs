@@ -2,8 +2,8 @@ use crate::bridge::{is_authorized_actor, now_epoch_ms, ApprovalDecision};
 use crate::dashboard::DashboardEvent;
 use crate::db::NewMessage;
 use crate::discord::commands::{
-    close, context, crabs, effort, help, interrupt, magpie, mcp, model, open, permissions, preview,
-    research, resume, schedule, skills, spawn, status, terminal,
+    browser, close, context, crabs, effort, help, interrupt, magpie, mcp, model, open, permissions,
+    preview, research, resume, schedule, skills, spawn, status, terminal,
 };
 use crate::discord::components_v2;
 use crate::discord::formatter::MessageChunker;
@@ -364,6 +364,7 @@ impl EventHandler for Handler {
             terminal::register(),
             open::register(),
             preview::register(),
+            browser::register(),
             permissions::register(),
             research::register(),
             schedule::register(),
@@ -438,7 +439,7 @@ impl EventHandler for Handler {
 
     // Do NOT listen for channel creations: sessions are only spawned via /spawn or when @tagged.
 
-    async fn thread_create(&self, ctx: Context, thread: GuildChannel) {
+    async fn thread_create(&self, _ctx: Context, thread: GuildChannel) {
         let thread_id = thread.id.get();
         let parent_id = match thread.parent_id {
             Some(pid) => pid.get(),
@@ -488,22 +489,6 @@ impl EventHandler for Handler {
                     "Forked Sidnorez side chat {} for thread '{}' (parent: {:?})",
                     session.chat_id, thread.name, session.parent_chat_id
                 );
-
-                let intro = format!(
-                    "🧵 **Sidnorez Side Chat Initialized**\n\
-                     - **Side Chat ID:** `{}`\n\
-                     - **Parent Chat ID:** `{}`\n\
-                     - **Working Directory:** `{}`\n\
-                     This thread branches context from the parent channel. You can test changes, run tasks, and explore code here without polluting the main channel's session.",
-                    session.chat_id,
-                    session.parent_chat_id.as_deref().unwrap_or("unknown"),
-                    session.project_dir
-                );
-
-                let _ = thread
-                    .id
-                    .send_message(&ctx.http, CreateMessage::new().content(intro))
-                    .await;
             }
             Err(e) => {
                 error!("Failed to fork side chat for thread {}: {}", thread.name, e);
@@ -532,6 +517,7 @@ impl EventHandler for Handler {
                         | "launch"
                         | "open"
                         | "preview"
+                        | "browser"
                         | "permissions"
                         | "research"
                         | "schedule"
@@ -571,6 +557,7 @@ impl EventHandler for Handler {
                     "terminal" | "launch" => terminal::run(&ctx, &command, &self.state).await,
                     "open" => open::run(&ctx, &command, &self.state).await,
                     "preview" => preview::run(&ctx, &command, &self.state).await,
+                    "browser" => browser::run(&ctx, &command, &self.state).await,
                     "permissions" => permissions::run(&ctx, &command, &self.state).await,
                     "research" => research::run(&ctx, &command, &self.state).await,
                     "schedule" => schedule::run(&ctx, &command, &self.state).await,
@@ -657,6 +644,13 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
+        // Ignore Discord system notifications (e.g. ThreadCreated announcements in parent channels)
+        if !matches!(
+            msg.kind,
+            serenity::all::MessageType::Regular | serenity::all::MessageType::InlineReply
+        ) {
+            return;
+        }
         // Ignore messages sent by bots, unless allowed by the modular bot-tester harness
         if msg.author.bot && !crate::test_harness::should_allow_bot_message(&ctx, &msg).await {
             return;

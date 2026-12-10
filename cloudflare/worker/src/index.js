@@ -43,12 +43,19 @@ async function verifyDiscordSignature(request, rawBodyBuffer, publicKeyHex) {
   const timestamp = request.headers.get("X-Signature-Timestamp");
   const proxyPayload = request.headers.get("X-Discord-Proxy-Payload");
 
-  if (!signature || !timestamp || !publicKeyHex) return false;
+  if (!signature || !timestamp || !publicKeyHex) {
+    return { ok: false, reason: "missing_header_or_key" };
+  }
 
   try {
     const keyBytes = hexToBytes(publicKeyHex);
     const sigBytes = decodeSignatureBytes(signature);
-    if (keyBytes.length !== 32 || sigBytes.length !== 64) return false;
+    if (keyBytes.length !== 32) {
+      return { ok: false, reason: `bad_key_len_${keyBytes.length}` };
+    }
+    if (sigBytes.length !== 64) {
+      return { ok: false, reason: `bad_sig_len_${sigBytes.length}` };
+    }
 
     const cryptoKey = await crypto.subtle.importKey(
       "raw",
@@ -60,35 +67,68 @@ async function verifyDiscordSignature(request, rawBodyBuffer, publicKeyHex) {
 
     const encoder = new TextEncoder();
     const timestampBytes = encoder.encode(timestamp);
+    const dotBytes = encoder.encode(".");
+    const rawBodyBytes =
+      rawBodyBuffer && rawBodyBuffer.byteLength > 0
+        ? new Uint8Array(rawBodyBuffer)
+        : new Uint8Array(0);
 
-    const candidates = [];
-    if (rawBodyBuffer && rawBodyBuffer.byteLength > 0) {
-      candidates.push(new Uint8Array(rawBodyBuffer));
-    } else {
-      candidates.push(new Uint8Array(0));
-    }
+    const concat = (...parts) => {
+      const total = parts.reduce((acc, p) => acc + p.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+
+    const messagesToTry = [concat(timestampBytes, rawBodyBytes)];
+    let decodedProxyBytes = null;
     if (proxyPayload) {
-      // Normalize base64url -> standard base64 before atob
       const stdB64 = proxyPayload.replace(/-/g, "+").replace(/_/g, "/");
       const padded = stdB64 + "=".repeat((4 - (stdB64.length % 4)) % 4);
       try {
         const bin = atob(padded);
-        candidates.push(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+        decodedProxyBytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
       } catch (_) {}
-      candidates.push(encoder.encode(proxyPayload));
+      const rawProxyBytes = encoder.encode(proxyPayload);
+
+      if (decodedProxyBytes) {
+        messagesToTry.push(concat(timestampBytes, decodedProxyBytes));
+        messagesToTry.push(decodedProxyBytes);
+        messagesToTry.push(concat(timestampBytes, dotBytes, decodedProxyBytes));
+      }
+      messagesToTry.push(concat(timestampBytes, rawProxyBytes));
+      messagesToTry.push(rawProxyBytes);
+      messagesToTry.push(concat(timestampBytes, dotBytes, rawProxyBytes));
     }
 
-    for (const payloadBytes of candidates) {
-      const merged = new Uint8Array(timestampBytes.length + payloadBytes.length);
-      merged.set(timestampBytes, 0);
-      merged.set(payloadBytes, timestampBytes.length);
-      if (await crypto.subtle.verify({ name: "Ed25519" }, cryptoKey, sigBytes, merged)) {
-        return true;
+    for (const msg of messagesToTry) {
+      if (await crypto.subtle.verify({ name: "Ed25519" }, cryptoKey, sigBytes, msg)) {
+        return { ok: true };
       }
     }
-    return false;
-  } catch (_) {
-    return false;
+    let decodedKeys = null;
+    if (decodedProxyBytes) {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(decodedProxyBytes));
+        if (parsed && typeof parsed === "object") {
+          decodedKeys = Object.keys(parsed);
+        }
+      } catch (_) {}
+    }
+    return {
+      ok: false,
+      reason: "verify_mismatch",
+      sigLen: signature.length,
+      sigBytesLen: sigBytes.length,
+      decodedProxyLen: decodedProxyBytes ? decodedProxyBytes.length : 0,
+      decodedKeys,
+    };
+  } catch (err) {
+    return { ok: false, reason: `exception: ${err?.message || String(err)}` };
   }
 }
 
@@ -501,10 +541,13 @@ export default {
     }
 
     if (signature && env.DISCORD_PUBLIC_KEY) {
-      const isVerified = await verifyDiscordSignature(request, rawBody, env.DISCORD_PUBLIC_KEY);
-      if (!isVerified) {
+      const verifyResult = await verifyDiscordSignature(request, rawBody, env.DISCORD_PUBLIC_KEY);
+      if (!verifyResult.ok) {
         return Response.json(
-          { error: "Unauthorized: Invalid Discord cryptographic signature (Ed25519)" },
+          {
+            error: "Unauthorized: Invalid Discord cryptographic signature (Ed25519)",
+            debug: verifyResult,
+          },
           {
             status: 401,
             headers: { "Cache-Control": "no-store" },

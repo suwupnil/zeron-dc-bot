@@ -635,6 +635,39 @@ else
     printf "%bNotice: Magpie CLI unavailable; skipping plugin registration.%b\n\n" "$YELLOW" "$RESET"
 fi
 
+# 4b. Install Browser Engine (chrome-headless-shell / Chromium) & chrome-devtools-mcp
+printf "%b===> Step 2b: Installing Browser Engine & chrome-devtools-mcp...%b\n" "$CYAN" "$RESET"
+BROWSER_DIR="${TARGET_HOME}/.local/share/sidnorez/browser"
+mkdir -p "$BROWSER_DIR"
+chown -R "$TARGET_USER:$TARGET_USER" "$BROWSER_DIR" 2>/dev/null || true
+
+if command -v npm &>/dev/null; then
+    run_as_root npm install -g chrome-devtools-mcp@latest || run_as_target_user npm install -g chrome-devtools-mcp@latest || true
+    if command -v chrome-devtools-mcp &>/dev/null; then
+        printf "%b✔ Installed chrome-devtools-mcp (%s)%b\n" "$GREEN" "$(command -v chrome-devtools-mcp)" "$RESET"
+    else
+        printf "%bNotice: chrome-devtools-mcp not on global PATH; sidnorez will invoke it via npx.%b\n" "$YELLOW" "$RESET"
+    fi
+
+    # Install chrome-headless-shell (x86_64/macOS) or fall back to distribution Chromium (e.g., Linux ARM64)
+    if ! find "$BROWSER_DIR" -name "chrome-headless-shell" -type f 2>/dev/null | grep -q .; then
+        if [ "$OS" = "Linux" ] && [ "$(uname -m)" = "aarch64" ]; then
+            if command -v apt-get &>/dev/null; then
+                run_as_root apt-get update -qq || true
+                run_as_root apt-get install -y chromium || run_as_root apt-get install -y chromium-browser || true
+            fi
+        else
+            run_as_target_user npx -y @puppeteer/browsers install chrome-headless-shell@stable --path "$BROWSER_DIR" || true
+            if [ "$OS" = "Linux" ] && command -v apt-get &>/dev/null; then
+                run_as_root npx -y @puppeteer/browsers install chrome-headless-shell@stable --path "$BROWSER_DIR" --install-deps >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+else
+    printf "%bNotice: npm not found; install Node.js/npm to enable chrome-devtools-mcp.%b\n" "$YELLOW" "$RESET"
+fi
+printf "\n"
+
 # 5. Setup Systemd Service (Linux only)
 if [ "$OS" = "Linux" ] && command -v systemctl &>/dev/null; then
     printf "%b===> Step 3: Systemd Daemon Service%b\n" "$CYAN" "$RESET"

@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod close;
 pub mod context;
 pub mod crabs;

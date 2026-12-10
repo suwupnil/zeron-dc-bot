@@ -75,6 +75,7 @@ All state is persisted in SQLite WAL mode (`SQLITE_DB_PATH`, default `./sidnorez
 | `/terminal` | Launch embedded VM terminal Activity | Discord native Activity integration (requires `MAGPIE_URL` & `UPDATE_SECRET`). |
 | `/open` | Launch the embedded Control Dashboard Activity (`/dashboard`) | Zero-Node Activity SPA with live WebSocket & `DASHBOARD_SECRET` auth (requires `MAGPIE_URL` & `UPDATE_SECRET`). |
 | `/preview <port>` | Preview any VM localhost web port inside Discord Activity | Reverse-proxied via `/preview/{port}/` with IPv4/IPv6 loopback fallback and `X-Frame-Options` stripping. |
+| `/browser [url]` | Open the shared interactive Chromium browser inside Discord Activity | Tabbed screencast canvas + mouse/keyboard control over `/preview/{port}`, persistent `--user-data-dir` profile, and `chrome-devtools-mcp` agent integration. |
 | `/permissions [mode]` | Set channel tool approval policy (`ask`, `auto_allow`, `yolo`) | Controls `InteractionBridge` gating for shell and file-mutating tools. |
 | `/schedule <time> <action>` | Create scheduled automations synced with Discord Events | Supports one-off and recurring schedules plus Discord Event cancellation sync. |
 | `/research <query> [depth]` | Deep web research with `.md` report attachment | Runs multi-step web lookup and posts a downloadable markdown summary. |

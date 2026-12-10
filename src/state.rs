@@ -108,6 +108,7 @@ pub struct AppState {
     pub github: Option<Arc<GitHubClient>>,
     pub dashboard_events: broadcast::Sender<DashboardEvent>,
     pub decision: DecisionClient,
+    pub browser: crate::browser::BrowserManager,
     pub http_client: reqwest::Client,
     pub sessions: Arc<RwLock<HashMap<u64, SessionData>>>,
     pub preferences: Arc<RwLock<Preferences>>,
@@ -155,12 +156,28 @@ impl AppState {
         )
         .with_refresh_token(config.cloudflare_refresh_token.clone());
 
+        let browser = crate::browser::BrowserManager::new(crate::browser::BrowserConfig {
+            cdp_port: config.browser_cdp_port,
+            ui_port: config.browser_ui_port,
+            profile_dir: config.browser_profile_dir.clone(),
+            binary_path: config.browser_bin.clone(),
+            devtools_mcp_command: config.chrome_devtools_mcp_cmd.clone(),
+        });
+
         let mut rig_backend = RigNativeBackend::new(magpie, db.clone())
             .with_bridge(bridge.clone())
             .with_default_model(config.default_model.clone())
             .with_approval_timeout(Duration::from_secs(config.approval_timeout_secs))
             .with_dashboard_events(dashboard_events.clone())
-            .with_decision(decision.clone());
+            .with_decision(decision.clone())
+            .with_browser(browser.clone())
+            .with_stdio_mcp_endpoint(
+                "chrome-devtools",
+                "Real Chromium web browser automation (`navigate_page`, `click`, `fill`, `take_screenshot`, `take_snapshot`, `evaluate_script`, `list_pages`, `new_page`, etc.) sharing the `/browser` persistent profile",
+                false,
+                config.chrome_devtools_mcp_cmd.clone(),
+                vec!["--browserUrl".to_string(), browser.cdp_http_url()],
+            );
         if let Some(ref memory_mcp_url) = config.magpie_memory_mcp_url {
             rig_backend = rig_backend
                 .with_mcp_endpoint(memory_mcp_url.clone(), config.magpie_gateway_key.clone());
@@ -216,6 +233,7 @@ impl AppState {
             github,
             dashboard_events,
             decision,
+            browser,
             http_client,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             preferences: Arc::new(RwLock::new(Preferences::default())),

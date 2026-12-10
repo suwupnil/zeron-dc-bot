@@ -97,6 +97,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Start internal Browser Activity UI server (lazily launches Chromium on /browser or MCP use)
+    if let Err(e) = state.browser.start_ui_server().await {
+        warn!(
+            "Failed to start Browser Activity UI on 127.0.0.1:{}: {}",
+            config.browser_ui_port, e
+        );
+    }
+
     // Start combined internal Axum HTTP server (/mcp, /dashboard, /healthz)
     let discord_http = Arc::new(serenity::http::Http::new(&config.discord_token));
     let dashboard_state = DashboardState::new(state.clone(), Arc::new(state.bridge.clone()))
