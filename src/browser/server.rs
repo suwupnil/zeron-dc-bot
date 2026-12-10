@@ -67,11 +67,9 @@ const NOVNC_WRAPPER_HTML: &str = r#"<!doctype html>
         var wsPath = "websockify" + (wsParams.toString() ? "?" + wsParams.toString() : "");
 
         var vncParams = new URLSearchParams();
-        vncParams.set("autoconnect", "true");
-        vncParams.set("resize", "remote");
+        vncParams.set("scale", "true");
         vncParams.set("path", wsPath);
         if (ch) vncParams.set("channel_id", ch);
-        if (port) vncParams.set("port", port);
 
         document.getElementById("vnc").src = "/vnc_lite.html?" + vncParams.toString();
       })();
