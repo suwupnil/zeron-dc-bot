@@ -58,20 +58,15 @@ const NOVNC_WRAPPER_HTML: &str = r#"<!doctype html>
     ></iframe>
     <script>
       (function () {
-        var parentParams = new URLSearchParams(window.location.search);
-        var ch = parentParams.get("channel_id");
-        var port = parentParams.get("port");
-        var wsParams = new URLSearchParams();
-        if (ch) wsParams.set("channel_id", ch);
-        if (port) wsParams.set("port", port);
-        var wsPath = "websockify" + (wsParams.toString() ? "?" + wsParams.toString() : "");
+        var isDiscordProxy = window.location.hostname.endsWith(".discordsays.com");
+        var prefix = isDiscordProxy ? "/preview/7692" : "";
+        var wsPath = (isDiscordProxy ? "preview/7692/" : "") + "websockify";
 
         var vncParams = new URLSearchParams();
         vncParams.set("scale", "true");
         vncParams.set("path", wsPath);
-        if (ch) vncParams.set("channel_id", ch);
 
-        document.getElementById("vnc").src = "/vnc_lite.html?" + vncParams.toString();
+        document.getElementById("vnc").src = prefix + "/vnc_lite.html?" + vncParams.toString();
       })();
     </script>
   </body>
