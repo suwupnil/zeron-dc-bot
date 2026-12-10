@@ -22,9 +22,11 @@
       // Minimal Discord Embedded App SDK IPC handshake so Discord reveals the Activity iframe.
       (function initDiscordIpc() {
         if (window.parent && window.parent !== window) {
-          var frameId = new URLSearchParams(window.location.search).get("frame_id") || "sidnorez-browser";
+          var params = new URLSearchParams(window.location.search);
+          var frameId = params.get("frame_id") || "sidnorez-browser";
+          var clientId = params.get("client_id") || (window.location.hostname.endsWith(".discordsays.com") ? window.location.hostname.split(".")[0] : "");
           try {
-            window.parent.postMessage([0, { v: 1, encoding: "json", frame_id: frameId }], "*");
+            window.parent.postMessage([0, { v: 1, encoding: "json", client_id: clientId, frame_id: frameId }], "*");
           } catch (_) {}
         }
       })();
