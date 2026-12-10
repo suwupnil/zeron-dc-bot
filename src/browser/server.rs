@@ -54,9 +54,28 @@ const NOVNC_WRAPPER_HTML: &str = r#"<!doctype html>
   <body>
     <iframe
       id="vnc"
-      src="/vnc_lite.html?autoconnect=true&resize=remote&path=websockify"
       allow="clipboard-read; clipboard-write"
     ></iframe>
+    <script>
+      (function () {
+        var parentParams = new URLSearchParams(window.location.search);
+        var ch = parentParams.get("channel_id");
+        var port = parentParams.get("port");
+        var wsParams = new URLSearchParams();
+        if (ch) wsParams.set("channel_id", ch);
+        if (port) wsParams.set("port", port);
+        var wsPath = "websockify" + (wsParams.toString() ? "?" + wsParams.toString() : "");
+
+        var vncParams = new URLSearchParams();
+        vncParams.set("autoconnect", "true");
+        vncParams.set("resize", "remote");
+        vncParams.set("path", wsPath);
+        if (ch) vncParams.set("channel_id", ch);
+        if (port) vncParams.set("port", port);
+
+        document.getElementById("vnc").src = "/vnc_lite.html?" + vncParams.toString();
+      })();
+    </script>
   </body>
 </html>"#;
 
