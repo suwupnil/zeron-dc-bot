@@ -28,13 +28,26 @@ export function getBasePath(): string {
   return "/";
 }
 
+function appendContextParams(rawUrl: string): string {
+  const srcParams = new URLSearchParams(window.location.search);
+  const extra = new URLSearchParams();
+  const channelId = srcParams.get("channel_id")?.trim();
+  const port = srcParams.get("port")?.trim();
+  if (channelId) extra.set("channel_id", channelId);
+  if (port) extra.set("port", port);
+  const qs = extra.toString();
+  if (!qs) return rawUrl;
+  const sep = rawUrl.includes("?") ? "&" : "?";
+  return `${rawUrl}${sep}${qs}`;
+}
+
 export function apiUrl(path: string): string {
-  return getBasePath() + path.replace(/^\//, "");
+  return appendContextParams(getBasePath() + path.replace(/^\//, ""));
 }
 
 export function wsUrl(): string {
   const proto = window.location.protocol === "https:" ? "wss://" : "ws://";
-  return proto + window.location.host + getBasePath() + "browser-ws";
+  return appendContextParams(proto + window.location.host + getBasePath() + "browser-ws");
 }
 
 export async function fetchTabs(): Promise<TabsResponse> {
