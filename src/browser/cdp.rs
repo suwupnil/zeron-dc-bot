@@ -443,6 +443,23 @@ impl CdpBrowserEngine {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        // Also terminate any orphaned browser process from a previous sidnorez run holding this CDP port.
+        if self.is_cdp_alive().await {
+            let pattern = format!("remote-debugging-port={}", self.cdp_port);
+            let _ = Command::new("pkill")
+                .args(["-f", &pattern])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            for _ in 0..20 {
+                if !self.is_cdp_alive().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
