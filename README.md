@@ -376,7 +376,7 @@ Test suite overview:
 
 | Component | Project | License | Role in `sidnorez` |
 | :--- | :--- | :--- | :--- |
-| **Browser Activity UI** | [`steel-dev/steel-browser`](https://github.com/steel-dev/steel-browser) | Apache-2.0 | React Browser UI shell (`src/browser/steel-ui/`) adapted for `/browser` CDP screencast & tab navigation |
+| **Browser Remote Display** | [`novnc/noVNC`](https://github.com/novnc/noVNC), [`TigerVNC`](https://github.com/TigerVNC/tigervnc), [`Openbox`](http://openbox.org/) | MPL-2.0 / GPL-2.0 | On-demand headful X11 Chromium streaming (`resize=remote`) inside `/browser` |
 | **Browser Automation MCP** | [`ChromeDevTools/chrome-devtools-mcp`](https://github.com/ChromeDevTools/chrome-devtools-mcp) | Apache-2.0 | MCP server giving the agent full control over the shared Chromium instance |
 | **Browser Engine** | [Chromium](https://www.chromium.org/) / `chrome-headless-shell` | BSD-3-Clause | Persistent `--user-data-dir` Blink engine driven over CDP |
 | **Discord Framework** | [`serenity-rs/serenity`](https://github.com/serenity-rs/serenity) | ISC | Discord Gateway events, Slash Commands, Components V2, and REST API |
@@ -393,4 +393,4 @@ Test suite overview:
 
 ## 📄 License
 
-Licensed under the [MIT License](LICENSE). (Vendored `src/browser/steel-ui/` components remain under the Apache-2.0 License from `steel-dev/steel-browser`.)
+Licensed under the [MIT License](LICENSE).

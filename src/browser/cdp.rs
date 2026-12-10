@@ -1,22 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tracing::{debug, info};
 
-use crate::browser::engine::{
-    BrowserEngine, BrowserStatus, BrowserTab, KeyEventPayload, MouseEventPayload, ScreencastFrame,
-    ScrollEventPayload,
-};
+use crate::browser::engine::{BrowserEngine, BrowserStatus, BrowserTab};
 use crate::error::{BotError, BotResult};
 
 const VIEWPORT_WIDTH: u32 = 1280;
@@ -41,7 +37,7 @@ struct ActiveCdpSession {
     task: JoinHandle<()>,
 }
 
-/// CDP-backed browser engine using `chrome-headless-shell` (or Chromium) with a persistent profile.
+/// CDP-backed browser engine using Chromium (headless at idle, TigerVNC/noVNC on demand) with a persistent profile.
 pub struct CdpBrowserEngine {
     cdp_port: u16,
     ui_port: u16,
@@ -51,8 +47,6 @@ pub struct CdpBrowserEngine {
     child: Mutex<Option<Child>>,
     resolved_bin: Mutex<Option<String>>,
     active_session: Mutex<Option<ActiveCdpSession>>,
-    last_frame: Arc<Mutex<Option<ScreencastFrame>>>,
-    frame_tx: broadcast::Sender<ScreencastFrame>,
     next_id: AtomicU64,
     start_lock: Mutex<()>,
     vnc_mode: AtomicBool,
@@ -65,7 +59,6 @@ impl CdpBrowserEngine {
         profile_dir: PathBuf,
         configured_bin: Option<String>,
     ) -> Self {
-        let (frame_tx, _) = broadcast::channel(32);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
@@ -79,8 +72,6 @@ impl CdpBrowserEngine {
             child: Mutex::new(None),
             resolved_bin: Mutex::new(None),
             active_session: Mutex::new(None),
-            last_frame: Arc::new(Mutex::new(None)),
-            frame_tx,
             next_id: AtomicU64::new(1),
             start_lock: Mutex::new(()),
             vnc_mode: AtomicBool::new(false),
@@ -195,47 +186,14 @@ impl CdpBrowserEngine {
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
-        let frame_tx = self.frame_tx.clone();
-        let last_frame = Arc::clone(&self.last_frame);
-        let tab_id_owned = tab_id.to_string();
-
-        // Enable Page + Runtime + viewport + Screencast + immediate initial screenshot
         let init_cmds = [
             json!({ "id": self.next_cdp_id(), "method": "Page.enable" }),
             json!({ "id": self.next_cdp_id(), "method": "Runtime.enable" }),
-            json!({
-                "id": self.next_cdp_id(),
-                "method": "Emulation.setDeviceMetricsOverride",
-                "params": {
-                    "width": VIEWPORT_WIDTH,
-                    "height": VIEWPORT_HEIGHT,
-                    "deviceScaleFactor": 1,
-                    "mobile": false
-                }
-            }),
-            json!({
-                "id": self.next_cdp_id(),
-                "method": "Page.startScreencast",
-                "params": {
-                    "format": "jpeg",
-                    "quality": 75,
-                    "maxWidth": VIEWPORT_WIDTH,
-                    "maxHeight": VIEWPORT_HEIGHT,
-                    "everyNthFrame": 1
-                }
-            }),
-            json!({
-                "id": 999_999,
-                "method": "Page.captureScreenshot",
-                "params": { "format": "jpeg", "quality": 75 }
-            }),
         ];
         for c in init_cmds {
             let _ = cmd_tx.send(c);
         }
 
-        let ack_tx = cmd_tx.clone();
-        let ack_counter = Arc::new(AtomicU64::new(900_000));
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -245,47 +203,8 @@ impl CdpBrowserEngine {
                         }
                     }
                     Some(msg_res) = ws_rx.next() => {
-                        let Ok(msg) = msg_res else { break };
-                        let WsMsg::Text(txt) = msg else { continue };
-                        let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
-                        if val.get("method").and_then(|m| m.as_str()) == Some("Page.screencastFrame") {
-                            let params = &val["params"];
-                            if let Some(session_id) = params.get("sessionId").and_then(|s| s.as_i64()) {
-                                let ack_id = ack_counter.fetch_add(1, Ordering::Relaxed);
-                                let _ = ack_tx.send(json!({
-                                    "id": ack_id,
-                                    "method": "Page.screencastFrameAck",
-                                    "params": { "sessionId": session_id }
-                                }));
-                            }
-                            if let Some(data) = params.get("data").and_then(|d| d.as_str()) {
-                                let meta = &params["metadata"];
-                                let width = meta.get("deviceWidth").and_then(|v| v.as_u64()).unwrap_or(VIEWPORT_WIDTH as u64) as u32;
-                                let height = meta.get("deviceHeight").and_then(|v| v.as_u64()).unwrap_or(VIEWPORT_HEIGHT as u64) as u32;
-                                let frame = ScreencastFrame {
-                                    tab_id: tab_id_owned.clone(),
-                                    data: data.to_string(),
-                                    width,
-                                    height,
-                                };
-                                if let Ok(mut lf) = last_frame.try_lock() {
-                                    *lf = Some(frame.clone());
-                                }
-                                let _ = frame_tx.send(frame);
-                            }
-                        } else if val.get("id").and_then(|i| i.as_u64()) == Some(999_999) {
-                            if let Some(data) = val["result"]["data"].as_str() {
-                                let frame = ScreencastFrame {
-                                    tab_id: tab_id_owned.clone(),
-                                    data: data.to_string(),
-                                    width: VIEWPORT_WIDTH,
-                                    height: VIEWPORT_HEIGHT,
-                                };
-                                if let Ok(mut lf) = last_frame.try_lock() {
-                                    *lf = Some(frame.clone());
-                                }
-                                let _ = frame_tx.send(frame);
-                            }
+                        if msg_res.is_err() {
+                            break;
                         }
                     }
                     else => break,
@@ -532,25 +451,7 @@ impl BrowserEngine for CdpBrowserEngine {
             self.cdp_port, tab_id
         );
         let _ = self.http.get(&activate_url).send().await;
-        let tx = self.ensure_cdp_session(tab_id).await?;
-        let _ = tx.send(json!({
-            "id": 999_999,
-            "method": "Page.captureScreenshot",
-            "params": { "format": "jpeg", "quality": 75 }
-        }));
         Ok(())
-    }
-
-    async fn capture_frame(&self, tab_id: &str) -> BotResult<Option<ScreencastFrame>> {
-        self.start().await?;
-        let tx = self.ensure_cdp_session(tab_id).await?;
-        let _ = tx.send(json!({
-            "id": 999_999,
-            "method": "Page.captureScreenshot",
-            "params": { "format": "jpeg", "quality": 75 }
-        }));
-        let guard = self.last_frame.lock().await;
-        Ok(guard.as_ref().filter(|f| f.tab_id == tab_id).cloned())
     }
 
     async fn new_tab(&self, url: Option<&str>) -> BotResult<BrowserTab> {
@@ -628,72 +529,6 @@ impl BrowserEngine for CdpBrowserEngine {
     async fn reload(&self, tab_id: &str) -> BotResult<()> {
         self.send_cdp_command(tab_id, "Page.reload", json!({}))
             .await
-    }
-
-    async fn dispatch_mouse(&self, tab_id: &str, ev: MouseEventPayload) -> BotResult<()> {
-        self.send_cdp_command(
-            tab_id,
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": ev.kind,
-                "x": ev.x,
-                "y": ev.y,
-                "button": ev.button,
-                "clickCount": ev.click_count,
-                "modifiers": ev.modifiers,
-            }),
-        )
-        .await
-    }
-
-    async fn dispatch_scroll(&self, tab_id: &str, ev: ScrollEventPayload) -> BotResult<()> {
-        self.send_cdp_command(
-            tab_id,
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": "mouseWheel",
-                "x": ev.x,
-                "y": ev.y,
-                "deltaX": ev.delta_x,
-                "deltaY": ev.delta_y,
-            }),
-        )
-        .await
-    }
-
-    async fn dispatch_key(&self, tab_id: &str, ev: KeyEventPayload) -> BotResult<()> {
-        if ev.kind == "char" {
-            if let Some(ref txt) = ev.text {
-                if !txt.is_empty() {
-                    return self
-                        .send_cdp_command(tab_id, "Input.insertText", json!({ "text": txt }))
-                        .await;
-                }
-            }
-            return Ok(());
-        }
-        let mut params = json!({
-            "type": ev.kind,
-            "key": ev.key,
-            "code": ev.code,
-            "modifiers": ev.modifiers,
-        });
-        if let Some(vk) = ev.windows_virtual_key_code {
-            params["windowsVirtualKeyCode"] = json!(vk);
-            params["nativeVirtualKeyCode"] = json!(vk);
-        }
-        if let Some(ref txt) = ev.text {
-            if !txt.is_empty() {
-                params["text"] = json!(txt);
-                params["unmodifiedText"] = json!(txt);
-            }
-        }
-        self.send_cdp_command(tab_id, "Input.dispatchKeyEvent", params)
-            .await
-    }
-
-    fn subscribe_frames(&self) -> broadcast::Receiver<ScreencastFrame> {
-        self.frame_tx.subscribe()
     }
 
     async fn set_vnc_mode(&self, enabled: bool) -> BotResult<bool> {
