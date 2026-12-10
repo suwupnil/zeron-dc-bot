@@ -694,38 +694,44 @@ impl BrowserEngine for CdpBrowserEngine {
     }
 
     async fn set_vnc_mode(&self, enabled: bool) -> BotResult<bool> {
-        let _start_guard = self.start_lock.lock().await;
-        let current = self.vnc_mode.load(Ordering::SeqCst);
-        if current == enabled && self.is_cdp_alive().await {
-            return Ok(enabled);
-        }
         if enabled && !vnc_binaries_available() {
             return Ok(false);
         }
 
-        // Preserve currently open tab URLs across the headless <-> headful restart.
-        let saved_urls: Vec<String> = self
-            .list_tabs()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| t.url)
-            .filter(|u| !u.is_empty() && u != "about:blank")
-            .collect();
+        // Capture currently open tab URLs before acquiring `start_lock` (list_tabs calls start()).
+        let saved_urls: Vec<String> = if self.is_cdp_alive().await {
+            self.list_tabs()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.url)
+                .filter(|u| !u.is_empty() && u != "about:blank")
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        info!(
-            "Switching browser mode: {} -> {} (preserving {} tab URLs)",
-            if current { "vnc-headful" } else { "headless" },
-            if enabled { "vnc-headful" } else { "headless" },
-            saved_urls.len()
-        );
+        {
+            let _start_guard = self.start_lock.lock().await;
+            let current = self.vnc_mode.load(Ordering::SeqCst);
+            if current == enabled && self.is_cdp_alive().await {
+                return Ok(enabled);
+            }
 
-        self.stop_locked().await;
-        if !enabled {
-            stop_vnc_stack().await;
+            info!(
+                "Switching browser mode: {} -> {} (preserving {} tab URLs)",
+                if current { "vnc-headful" } else { "headless" },
+                if enabled { "vnc-headful" } else { "headless" },
+                saved_urls.len()
+            );
+
+            self.stop_locked().await;
+            if !enabled {
+                stop_vnc_stack().await;
+            }
+            self.vnc_mode.store(enabled, Ordering::SeqCst);
+            self.start_locked().await?;
         }
-        self.vnc_mode.store(enabled, Ordering::SeqCst);
-        self.start_locked().await?;
 
         if !saved_urls.is_empty() {
             if let Ok(tabs) = self.list_tabs().await {
