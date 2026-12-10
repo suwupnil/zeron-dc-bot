@@ -19,6 +19,45 @@ use crate::browser::engine::{
 
 const BROWSER_UI_HTML: &str = include_str!("steel-ui/dist/index.html");
 
+const NOVNC_WRAPPER_HTML: &str = r#"<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sidnorez Browser</title>
+    <style>
+      html, body, iframe {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        overflow: hidden;
+        background: #0f1115;
+      }
+    </style>
+    <script>
+      (function initDiscordIpc() {
+        if (window.parent && window.parent !== window) {
+          var params = new URLSearchParams(window.location.search);
+          var frameId = params.get("frame_id") || "sidnorez-browser";
+          var clientId = params.get("client_id") || (window.location.hostname.endsWith(".discordsays.com") ? window.location.hostname.split(".")[0] : "");
+          try {
+            window.parent.postMessage([0, { v: 1, encoding: "json", client_id: clientId, frame_id: frameId }], "*");
+          } catch (_) {}
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <iframe
+      id="vnc"
+      src="/vnc_lite.html?autoconnect=true&resize=remote&path=websockify"
+      allow="clipboard-read; clipboard-write"
+    ></iframe>
+  </body>
+</html>"#;
+
 #[derive(Clone)]
 struct BrowserUiState {
     engine: Arc<dyn BrowserEngine>,
@@ -95,6 +134,8 @@ pub fn browser_router(engine: Arc<dyn BrowserEngine>) -> Router {
         .route("/api/nav/{action}", post(nav_action_handler))
         .route("/browser-ws", get(ws_handler))
         .route("/ws", get(ws_handler))
+        .route("/websockify", get(websockify_ws_handler))
+        .fallback(novnc_asset_fallback)
         .with_state(state)
 }
 
@@ -116,7 +157,116 @@ pub async fn spawn_browser_ui_server(
 }
 
 async fn index_handler() -> Html<&'static str> {
-    Html(BROWSER_UI_HTML)
+    if std::path::Path::new("/usr/share/novnc/vnc_lite.html").is_file() {
+        Html(NOVNC_WRAPPER_HTML)
+    } else {
+        Html(BROWSER_UI_HTML)
+    }
+}
+
+async fn websockify_ws_handler(ws: WebSocketUpgrade) -> Response {
+    ws.protocols(["binary"]).on_upgrade(proxy_websockify)
+}
+
+async fn proxy_websockify(client_ws: WebSocket) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message as TMsg;
+
+    let mut req = match "ws://127.0.0.1:7693/websockify".into_client_request() {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("Failed to build websockify request: {}", e);
+            return;
+        }
+    };
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        axum::http::HeaderValue::from_static("binary"),
+    );
+
+    let (upstream_ws, _) = match tokio_tungstenite::connect_async(req).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!("Failed to connect to local websockify on 127.0.0.1:7693: {}", e);
+            return;
+        }
+    };
+
+    let (mut up_tx, mut up_rx) = upstream_ws.split();
+    let (mut cl_tx, mut cl_rx) = client_ws.split();
+
+    let c2u = async {
+        while let Some(Ok(msg)) = cl_rx.next().await {
+            let tmsg = match msg {
+                WsMsg::Binary(b) => TMsg::Binary(b.to_vec().into()),
+                WsMsg::Text(t) => TMsg::Text(t.to_string().into()),
+                WsMsg::Ping(p) => TMsg::Ping(p.to_vec().into()),
+                WsMsg::Pong(p) => TMsg::Pong(p.to_vec().into()),
+                WsMsg::Close(_) => {
+                    let _ = up_tx.send(TMsg::Close(None)).await;
+                    break;
+                }
+            };
+            if up_tx.send(tmsg).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let u2c = async {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            let wmsg = match msg {
+                TMsg::Binary(b) => WsMsg::Binary(b.to_vec().into()),
+                TMsg::Text(t) => WsMsg::Text(t.to_string().into()),
+                TMsg::Ping(p) => WsMsg::Ping(p.to_vec().into()),
+                TMsg::Pong(p) => WsMsg::Pong(p.to_vec().into()),
+                TMsg::Close(_) => {
+                    let _ = cl_tx.send(WsMsg::Close(None)).await;
+                    break;
+                }
+                _ => continue,
+            };
+            if cl_tx.send(wmsg).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = c2u => {},
+        _ = u2c => {},
+    }
+}
+
+async fn novnc_asset_fallback(uri: axum::http::Uri) -> Response {
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let target = format!("http://127.0.0.1:7693{}", path_and_query);
+    let client = reqwest::Client::new();
+    match client.get(&target).send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            match resp.bytes().await {
+                Ok(bytes) => (
+                    status,
+                    [(axum::http::header::CONTENT_TYPE, content_type)],
+                    bytes,
+                )
+                    .into_response(),
+                Err(e) => (StatusCode::BAD_GATEWAY, format!("Upstream read error: {e}")).into_response(),
+            }
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
 }
 
 async fn resolve_active_tab(

@@ -372,12 +372,15 @@ impl BrowserEngine for CdpBrowserEngine {
             std::fs::canonicalize(&self.profile_dir).unwrap_or_else(|_| self.profile_dir.clone());
 
         let mut cmd = Command::new(&bin);
+        let vnc_active = ensure_vnc_stack().await;
         let bin_name = bin
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !bin_name.contains("headless-shell") {
+        if vnc_active {
+            cmd.env("DISPLAY", ":99").arg("--start-maximized");
+        } else if !bin_name.contains("headless-shell") {
             cmd.arg("--headless=new");
         }
         cmd.arg(format!("--remote-debugging-port={}", self.cdp_port))
@@ -660,6 +663,70 @@ impl Drop for CdpBrowserEngine {
             }
         }
     }
+}
+
+async fn ensure_vnc_stack() -> bool {
+    let has_vnc = find_in_path("Xtigervnc").is_some()
+        && find_in_path("websockify").is_some()
+        && Path::new("/usr/share/novnc").is_dir();
+    if !has_vnc {
+        return false;
+    }
+
+    if tokio::net::TcpStream::connect("127.0.0.1:5999")
+        .await
+        .is_err()
+    {
+        let _ = Command::new("Xtigervnc")
+            .args([
+                ":99",
+                "-geometry",
+                "1280x800",
+                "-depth",
+                "24",
+                "-rfbport",
+                "5999",
+                "-SecurityTypes",
+                "None",
+                "-localhost",
+                "yes",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        if find_in_path("openbox").is_some() {
+            let _ = Command::new("openbox")
+                .env("DISPLAY", ":99")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    if tokio::net::TcpStream::connect("127.0.0.1:7693")
+        .await
+        .is_err()
+    {
+        let _ = Command::new("websockify")
+            .args([
+                "--web",
+                "/usr/share/novnc",
+                "127.0.0.1:7693",
+                "127.0.0.1:5999",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    true
 }
 
 fn find_in_path(bin_name: &str) -> Option<PathBuf> {
