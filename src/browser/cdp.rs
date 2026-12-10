@@ -398,6 +398,7 @@ impl CdpBrowserEngine {
             .arg("--remote-debugging-address=127.0.0.1")
             .arg(format!("--user-data-dir={}", abs_profile.display()))
             .arg("--no-sandbox")
+            .arg("--test-type")
             .arg("--disable-dev-shm-usage")
             .arg("--disable-gpu")
             .arg("--no-first-run")
@@ -813,9 +814,15 @@ async fn ensure_vnc_stack() -> bool {
                 ob_cfg,
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
+  <theme>
+    <titleLayout>NLMC</titleLayout>
+    <keepBorder>yes</keepBorder>
+  </theme>
+  <resize>
+    <drawContents>yes</drawContents>
+  </resize>
   <applications>
     <application type="normal">
-      <decor>no</decor>
       <maximized>true</maximized>
     </application>
   </applications>
