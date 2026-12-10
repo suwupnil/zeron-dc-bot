@@ -17,7 +17,7 @@ use crate::browser::engine::{
     BrowserEngine, KeyEventPayload, MouseEventPayload, ScrollEventPayload,
 };
 
-const BROWSER_UI_HTML: &str = include_str!("ui.html");
+const BROWSER_UI_HTML: &str = include_str!("steel-ui/dist/index.html");
 
 #[derive(Clone)]
 struct BrowserUiState {

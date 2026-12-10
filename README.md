@@ -370,6 +370,27 @@ Test suite overview:
 
 ---
 
+## 🙏 Credits & Third-Party Attributions
+
+`sidnorez` builds on and integrates the following open-source projects, tools, and services:
+
+| Component | Project | License | Role in `sidnorez` |
+| :--- | :--- | :--- | :--- |
+| **Browser Activity UI** | [`steel-dev/steel-browser`](https://github.com/steel-dev/steel-browser) | Apache-2.0 | React Browser UI shell (`src/browser/steel-ui/`) adapted for `/browser` CDP screencast & tab navigation |
+| **Browser Automation MCP** | [`ChromeDevTools/chrome-devtools-mcp`](https://github.com/ChromeDevTools/chrome-devtools-mcp) | Apache-2.0 | MCP server giving the agent full control over the shared Chromium instance |
+| **Browser Engine** | [Chromium](https://www.chromium.org/) / `chrome-headless-shell` | BSD-3-Clause | Persistent `--user-data-dir` Blink engine driven over CDP |
+| **Discord Framework** | [`serenity-rs/serenity`](https://github.com/serenity-rs/serenity) | ISC | Discord Gateway events, Slash Commands, Components V2, and REST API |
+| **AI Agent Loop** | [`0xPlaygrounds/rig`](https://github.com/0xPlaygrounds/rig) (`rig-core`, `rig-agent`, `rig-rmcp`) | MIT | Native Rust multi-turn tool-calling agent runtime |
+| **MCP SDK** | [`modelcontextprotocol/rust-sdk`](https://github.com/modelcontextprotocol/rust-sdk) (`rmcp`) | MIT / Apache-2.0 | Streamable HTTP `/mcp` server & stdio MCP client |
+| **Web & WebSocket Server** | [`tokio-rs/axum`](https://github.com/tokio-rs/axum), [`tokio-rs/tokio`](https://github.com/tokio-rs/tokio), [`snapview/tokio-tungstenite`](https://github.com/snapview/tokio-tungstenite) | MIT | Embedded `/dashboard`, `/preview/{port}`, and `/browser` HTTP/WS plane |
+| **Database** | [`rusqlite/rusqlite`](https://github.com/rusqlite/rusqlite) & SQLite FTS5 | MIT / Public Domain | Persistent WAL SQLite store (`sessions`, `messages_fts`, `skills_fts`, `crab_runs`, `scheduled_automations`) |
+| **GitHub Integration** | [`XAMPPRocky/octocrab`](https://github.com/XAMPPRocky/octocrab) | MIT / Apache-2.0 | Repository PR, issue, and workflow sync |
+| **Web Terminal** | [`xtermjs/xterm.js`](https://github.com/xtermjs/xterm.js) | MIT | Embedded `/terminal` browser terminal UI |
+| **Edge Proxy & Multimodal AI** | [Cloudflare Workers](https://workers.cloudflare.com/) & Workers AI (`@cf/cloudflare/clef-flash`, `@cf/openai/whisper`, `@cf/llava-hf/llava-1.5-7b-hf`) | — | Discord Activity reverse proxy, chatter decision model, STT, and OCR |
+| **Media & OCR Utilities** | [`FFmpeg`](https://ffmpeg.org/), [`Tesseract OCR`](https://github.com/tesseract-ocr/tesseract), [`Groq`](https://groq.com/) / [`OpenAI`](https://openai.com/) Whisper | LGPL/GPL / Apache-2.0 | Voice-note transcoding, STT, and fallback OCR |
+
+---
+
 ## 📄 License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). (Vendored `src/browser/steel-ui/` components remain under the Apache-2.0 License from `steel-dev/steel-browser`.)
