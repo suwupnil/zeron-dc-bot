@@ -63,10 +63,11 @@ const NOVNC_WRAPPER_HTML: &str = r#"<!doctype html>
         var wsPath = (isDiscordProxy ? "preview/7692/" : "") + "websockify";
 
         var vncParams = new URLSearchParams();
-        vncParams.set("scale", "true");
+        vncParams.set("autoconnect", "true");
+        vncParams.set("resize", "remote");
         vncParams.set("path", wsPath);
 
-        document.getElementById("vnc").src = prefix + "/vnc_lite.html?" + vncParams.toString();
+        document.getElementById("vnc").src = prefix + "/vnc.html?" + vncParams.toString();
       })();
     </script>
   </body>
@@ -177,7 +178,7 @@ pub async fn spawn_browser_ui_server(
 }
 
 async fn index_handler(State(state): State<BrowserUiState>) -> Html<&'static str> {
-    if std::path::Path::new("/usr/share/novnc/vnc_lite.html").is_file() {
+    if std::path::Path::new("/usr/share/novnc/vnc.html").is_file() {
         if let Some(handle) = state.vnc_idle_task.lock().await.take() {
             handle.abort();
         }
@@ -315,7 +316,7 @@ async fn novnc_asset_fallback(
     let client = reqwest::Client::new();
     let resp = match client.get(&target).send().await {
         Ok(r) => Ok(r),
-        Err(_) if std::path::Path::new("/usr/share/novnc/vnc_lite.html").is_file() => {
+        Err(_) if std::path::Path::new("/usr/share/novnc/vnc.html").is_file() => {
             let _ = state.engine.set_vnc_mode(true).await;
             client.get(&target).send().await
         }

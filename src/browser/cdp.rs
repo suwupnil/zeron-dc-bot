@@ -385,8 +385,14 @@ impl CdpBrowserEngine {
             .to_ascii_lowercase();
         if vnc_active {
             cmd.env("DISPLAY", ":99").arg("--start-maximized");
-        } else if !bin_name.contains("headless-shell") {
-            cmd.arg("--headless=new");
+        } else {
+            if !bin_name.contains("headless-shell") {
+                cmd.arg("--headless=new");
+            }
+            cmd.arg(format!(
+                "--window-size={},{}",
+                VIEWPORT_WIDTH, VIEWPORT_HEIGHT
+            ));
         }
         cmd.arg(format!("--remote-debugging-port={}", self.cdp_port))
             .arg("--remote-debugging-address=127.0.0.1")
@@ -396,10 +402,6 @@ impl CdpBrowserEngine {
             .arg("--disable-gpu")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            .arg(format!(
-                "--window-size={},{}",
-                VIEWPORT_WIDTH, VIEWPORT_HEIGHT
-            ))
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
