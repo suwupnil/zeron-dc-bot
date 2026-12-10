@@ -259,22 +259,25 @@ async fn ws_handler(State(state): State<BrowserUiState>, ws: WebSocketUpgrade) -
 }
 
 async fn handle_browser_ws(socket: WebSocket, engine: Arc<dyn BrowserEngine>) {
+    // Subscribe BEFORE triggering select_tab/capture_frame so no initial frame is missed.
+    let mut frame_rx = engine.subscribe_frames();
+    let mut initial_frame = None;
+
     if let Ok(tabs) = engine.list_tabs().await {
         let active = engine.health().await.active_tab_id;
-        if active.is_none() {
-            if let Some(first) = tabs.first() {
-                let _ = engine.select_tab(&first.id).await;
-            }
-        } else if let Some(ref tab_id) = active {
-            let _ = engine.select_tab(tab_id).await;
+        let target_id = active
+            .filter(|id| tabs.iter().any(|t| &t.id == id))
+            .or_else(|| tabs.first().map(|t| t.id.clone()));
+        if let Some(tid) = target_id {
+            let _ = engine.select_tab(&tid).await;
+            initial_frame = engine.capture_frame(&tid).await.ok().flatten();
         }
     }
 
-    let mut frame_rx = engine.subscribe_frames();
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let send_task = tokio::spawn(async move {
-        while let Ok(frame) = frame_rx.recv().await {
+        if let Some(frame) = initial_frame {
             let msg: Value = json!({
                 "type": "frame",
                 "tab_id": frame.tab_id,
@@ -287,7 +290,29 @@ async fn handle_browser_ws(socket: WebSocket, engine: Arc<dyn BrowserEngine>) {
                 .await
                 .is_err()
             {
-                break;
+                return;
+            }
+        }
+        loop {
+            match frame_rx.recv().await {
+                Ok(frame) => {
+                    let msg: Value = json!({
+                        "type": "frame",
+                        "tab_id": frame.tab_id,
+                        "data": frame.data,
+                        "width": frame.width,
+                        "height": frame.height,
+                    });
+                    if ws_tx
+                        .send(WsMsg::Text(msg.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
         }
     });

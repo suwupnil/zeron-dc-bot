@@ -95,5 +95,8 @@ pub trait BrowserEngine: Send + Sync {
     async fn dispatch_mouse(&self, tab_id: &str, ev: MouseEventPayload) -> BotResult<()>;
     async fn dispatch_scroll(&self, tab_id: &str, ev: ScrollEventPayload) -> BotResult<()>;
     async fn dispatch_key(&self, tab_id: &str, ev: KeyEventPayload) -> BotResult<()>;
+    async fn capture_frame(&self, _tab_id: &str) -> BotResult<Option<ScreencastFrame>> {
+        Ok(None)
+    }
     fn subscribe_frames(&self) -> broadcast::Receiver<ScreencastFrame>;
 }

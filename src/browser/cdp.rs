@@ -51,6 +51,7 @@ pub struct CdpBrowserEngine {
     child: Mutex<Option<Child>>,
     resolved_bin: Mutex<Option<String>>,
     active_session: Mutex<Option<ActiveCdpSession>>,
+    last_frame: Arc<Mutex<Option<ScreencastFrame>>>,
     frame_tx: broadcast::Sender<ScreencastFrame>,
     next_id: AtomicU64,
     start_lock: Mutex<()>,
@@ -77,6 +78,7 @@ impl CdpBrowserEngine {
             child: Mutex::new(None),
             resolved_bin: Mutex::new(None),
             active_session: Mutex::new(None),
+            last_frame: Arc::new(Mutex::new(None)),
             frame_tx,
             next_id: AtomicU64::new(1),
             start_lock: Mutex::new(()),
@@ -192,9 +194,10 @@ impl CdpBrowserEngine {
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
         let frame_tx = self.frame_tx.clone();
+        let last_frame = Arc::clone(&self.last_frame);
         let tab_id_owned = tab_id.to_string();
 
-        // Enable Page + Runtime + viewport + Screencast immediately on attach
+        // Enable Page + Runtime + viewport + Screencast + immediate initial screenshot
         let init_cmds = [
             json!({ "id": self.next_cdp_id(), "method": "Page.enable" }),
             json!({ "id": self.next_cdp_id(), "method": "Runtime.enable" }),
@@ -218,6 +221,11 @@ impl CdpBrowserEngine {
                     "maxHeight": VIEWPORT_HEIGHT,
                     "everyNthFrame": 1
                 }
+            }),
+            json!({
+                "id": 999_999,
+                "method": "Page.captureScreenshot",
+                "params": { "format": "jpeg", "quality": 75 }
             }),
         ];
         for c in init_cmds {
@@ -252,12 +260,29 @@ impl CdpBrowserEngine {
                                 let meta = &params["metadata"];
                                 let width = meta.get("deviceWidth").and_then(|v| v.as_u64()).unwrap_or(VIEWPORT_WIDTH as u64) as u32;
                                 let height = meta.get("deviceHeight").and_then(|v| v.as_u64()).unwrap_or(VIEWPORT_HEIGHT as u64) as u32;
-                                let _ = frame_tx.send(ScreencastFrame {
+                                let frame = ScreencastFrame {
                                     tab_id: tab_id_owned.clone(),
                                     data: data.to_string(),
                                     width,
                                     height,
-                                });
+                                };
+                                if let Ok(mut lf) = last_frame.try_lock() {
+                                    *lf = Some(frame.clone());
+                                }
+                                let _ = frame_tx.send(frame);
+                            }
+                        } else if val.get("id").and_then(|i| i.as_u64()) == Some(999_999) {
+                            if let Some(data) = val["result"]["data"].as_str() {
+                                let frame = ScreencastFrame {
+                                    tab_id: tab_id_owned.clone(),
+                                    data: data.to_string(),
+                                    width: VIEWPORT_WIDTH,
+                                    height: VIEWPORT_HEIGHT,
+                                };
+                                if let Ok(mut lf) = last_frame.try_lock() {
+                                    *lf = Some(frame.clone());
+                                }
+                                let _ = frame_tx.send(frame);
                             }
                         }
                     }
@@ -462,8 +487,25 @@ impl BrowserEngine for CdpBrowserEngine {
             self.cdp_port, tab_id
         );
         let _ = self.http.get(&activate_url).send().await;
-        let _ = self.ensure_cdp_session(tab_id).await?;
+        let tx = self.ensure_cdp_session(tab_id).await?;
+        let _ = tx.send(json!({
+            "id": 999_999,
+            "method": "Page.captureScreenshot",
+            "params": { "format": "jpeg", "quality": 75 }
+        }));
         Ok(())
+    }
+
+    async fn capture_frame(&self, tab_id: &str) -> BotResult<Option<ScreencastFrame>> {
+        self.start().await?;
+        let tx = self.ensure_cdp_session(tab_id).await?;
+        let _ = tx.send(json!({
+            "id": 999_999,
+            "method": "Page.captureScreenshot",
+            "params": { "format": "jpeg", "quality": 75 }
+        }));
+        let guard = self.last_frame.lock().await;
+        Ok(guard.as_ref().filter(|f| f.tab_id == tab_id).cloned())
     }
 
     async fn new_tab(&self, url: Option<&str>) -> BotResult<BrowserTab> {
