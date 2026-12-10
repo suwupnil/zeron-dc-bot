@@ -298,9 +298,20 @@ async fn proxy_websockify(state: BrowserUiState, client_ws: WebSocket) {
         }
     };
 
+    let watchdog_state = state.clone();
+    let keep_browser_alive = async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if !watchdog_state.engine.health().await.running {
+                let _ = watchdog_state.engine.start().await;
+            }
+        }
+    };
+
     tokio::select! {
         _ = c2u => {},
         _ = u2c => {},
+        _ = keep_browser_alive => {},
     }
 }
 

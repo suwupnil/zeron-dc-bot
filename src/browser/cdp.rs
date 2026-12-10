@@ -808,7 +808,22 @@ async fn ensure_vnc_stack() -> bool {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         if find_in_path("openbox").is_some() {
+            let ob_cfg = "/tmp/sidnorez-openbox.xml";
+            let _ = std::fs::write(
+                ob_cfg,
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application type="normal">
+      <decor>no</decor>
+      <maximized>true</maximized>
+    </application>
+  </applications>
+</openbox_config>
+"#,
+            );
             let _ = Command::new("openbox")
+                .args(["--config-file", ob_cfg])
                 .env("DISPLAY", ":99")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
