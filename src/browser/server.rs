@@ -1,5 +1,7 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -61,6 +63,8 @@ const NOVNC_WRAPPER_HTML: &str = r#"<!doctype html>
 #[derive(Clone)]
 struct BrowserUiState {
     engine: Arc<dyn BrowserEngine>,
+    active_vnc_clients: Arc<AtomicUsize>,
+    vnc_idle_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,7 +128,11 @@ fn default_clicks() -> i64 {
 }
 
 pub fn browser_router(engine: Arc<dyn BrowserEngine>) -> Router {
-    let state = BrowserUiState { engine };
+    let state = BrowserUiState {
+        engine,
+        active_vnc_clients: Arc::new(AtomicUsize::new(0)),
+        vnc_idle_task: Arc::new(tokio::sync::Mutex::new(None)),
+    };
     Router::new()
         .route("/", get(index_handler))
         .route("/api/tabs", get(list_tabs_handler).post(new_tab_handler))
@@ -156,21 +164,66 @@ pub async fn spawn_browser_ui_server(
     Ok(bound)
 }
 
-async fn index_handler() -> Html<&'static str> {
+async fn index_handler(State(state): State<BrowserUiState>) -> Html<&'static str> {
     if std::path::Path::new("/usr/share/novnc/vnc_lite.html").is_file() {
+        if let Some(handle) = state.vnc_idle_task.lock().await.take() {
+            handle.abort();
+        }
+        let _ = state.engine.set_vnc_mode(true).await;
         Html(NOVNC_WRAPPER_HTML)
     } else {
         Html(BROWSER_UI_HTML)
     }
 }
 
-async fn websockify_ws_handler(ws: WebSocketUpgrade) -> Response {
-    ws.protocols(["binary"]).on_upgrade(proxy_websockify)
+async fn websockify_ws_handler(
+    State(state): State<BrowserUiState>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.protocols(["binary"])
+        .on_upgrade(move |socket| proxy_websockify(state, socket))
 }
 
-async fn proxy_websockify(client_ws: WebSocket) {
+async fn proxy_websockify(state: BrowserUiState, client_ws: WebSocket) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message as TMsg;
+
+    if let Some(handle) = state.vnc_idle_task.lock().await.take() {
+        handle.abort();
+    }
+    state.active_vnc_clients.fetch_add(1, Ordering::SeqCst);
+
+    struct VncClientGuard {
+        state: BrowserUiState,
+    }
+    impl Drop for VncClientGuard {
+        fn drop(&mut self) {
+            let prev = self.state.active_vnc_clients.fetch_sub(1, Ordering::SeqCst);
+            if prev <= 1 {
+                let state = self.state.clone();
+                tokio::spawn(async move {
+                    let mut guard = state.vnc_idle_task.lock().await;
+                    if let Some(old) = guard.take() {
+                        old.abort();
+                    }
+                    let idle_state = state.clone();
+                    *guard = Some(tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        if idle_state.active_vnc_clients.load(Ordering::SeqCst) == 0 {
+                            let _ = idle_state.engine.set_vnc_mode(false).await;
+                        }
+                    }));
+                });
+            }
+        }
+    }
+    let _guard = VncClientGuard {
+        state: state.clone(),
+    };
+
+    if let Err(e) = state.engine.set_vnc_mode(true).await {
+        warn!("Failed to switch browser to VNC headful mode: {}", e);
+    }
 
     let mut req = match "ws://127.0.0.1:7693/websockify".into_client_request() {
         Ok(r) => r,
@@ -238,14 +291,25 @@ async fn proxy_websockify(client_ws: WebSocket) {
     }
 }
 
-async fn novnc_asset_fallback(uri: axum::http::Uri) -> Response {
+async fn novnc_asset_fallback(
+    State(state): State<BrowserUiState>,
+    uri: axum::http::Uri,
+) -> Response {
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
     let target = format!("http://127.0.0.1:7693{}", path_and_query);
     let client = reqwest::Client::new();
-    match client.get(&target).send().await {
+    let resp = match client.get(&target).send().await {
+        Ok(r) => Ok(r),
+        Err(_) if std::path::Path::new("/usr/share/novnc/vnc_lite.html").is_file() => {
+            let _ = state.engine.set_vnc_mode(true).await;
+            client.get(&target).send().await
+        }
+        Err(e) => Err(e),
+    };
+    match resp {
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

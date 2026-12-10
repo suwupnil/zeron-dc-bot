@@ -663,6 +663,15 @@ if command -v npm &>/dev/null; then
             fi
         fi
     fi
+
+    # Install TigerVNC + noVNC + openbox on Linux for on-demand headful /browser viewing
+    if [ "$OS" = "Linux" ] && command -v apt-get &>/dev/null; then
+        if ! command -v Xtigervnc &>/dev/null || [ ! -f /usr/share/novnc/vnc_lite.html ]; then
+            echo "Installing TigerVNC, noVNC, websockify, and openbox for /browser..."
+            run_as_root apt-get update -qq || true
+            run_as_root apt-get install -y tigervnc-standalone-server novnc websockify openbox || true
+        fi
+    fi
 else
     printf "%bNotice: npm not found; install Node.js/npm to enable chrome-devtools-mcp.%b\n" "$YELLOW" "$RESET"
 fi

@@ -98,5 +98,9 @@ pub trait BrowserEngine: Send + Sync {
     async fn capture_frame(&self, _tab_id: &str) -> BotResult<Option<ScreencastFrame>> {
         Ok(None)
     }
+    /// Switch between headless (`false`) and VNC headful (`true`) mode on demand.
+    async fn set_vnc_mode(&self, _enabled: bool) -> BotResult<bool> {
+        Ok(false)
+    }
     fn subscribe_frames(&self) -> broadcast::Receiver<ScreencastFrame>;
 }

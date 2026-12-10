@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,6 +55,7 @@ pub struct CdpBrowserEngine {
     frame_tx: broadcast::Sender<ScreencastFrame>,
     next_id: AtomicU64,
     start_lock: Mutex<()>,
+    vnc_mode: AtomicBool,
 }
 
 impl CdpBrowserEngine {
@@ -82,6 +83,7 @@ impl CdpBrowserEngine {
             frame_tx,
             next_id: AtomicU64::new(1),
             start_lock: Mutex::new(()),
+            vnc_mode: AtomicBool::new(false),
         }
     }
 
@@ -334,10 +336,8 @@ impl CdpBrowserEngine {
     }
 }
 
-#[async_trait::async_trait]
-impl BrowserEngine for CdpBrowserEngine {
-    async fn start(&self) -> BotResult<()> {
-        let _start_guard = self.start_lock.lock().await;
+impl CdpBrowserEngine {
+    async fn start_locked(&self) -> BotResult<()> {
         if self.is_cdp_alive().await {
             return Ok(());
         }
@@ -372,7 +372,12 @@ impl BrowserEngine for CdpBrowserEngine {
             std::fs::canonicalize(&self.profile_dir).unwrap_or_else(|_| self.profile_dir.clone());
 
         let mut cmd = Command::new(&bin);
-        let vnc_active = ensure_vnc_stack().await;
+        let want_vnc = self.vnc_mode.load(Ordering::SeqCst);
+        let vnc_active = if want_vnc {
+            ensure_vnc_stack().await
+        } else {
+            false
+        };
         let bin_name = bin
             .file_name()
             .and_then(|s| s.to_str())
@@ -412,8 +417,9 @@ impl BrowserEngine for CdpBrowserEngine {
         for _ in 0..65 {
             if self.is_cdp_alive().await {
                 info!(
-                    "Browser engine started ({}, CDP=127.0.0.1:{}, profile={})",
+                    "Browser engine started ({}, mode={}, CDP=127.0.0.1:{}, profile={})",
                     bin.display(),
+                    if vnc_active { "vnc-headful" } else { "headless" },
                     self.cdp_port,
                     abs_profile.display()
                 );
@@ -429,13 +435,29 @@ impl BrowserEngine for CdpBrowserEngine {
         )))
     }
 
-    async fn stop(&self) -> BotResult<()> {
+    async fn stop_locked(&self) {
         if let Some(sess) = self.active_session.lock().await.take() {
             sess.task.abort();
         }
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BrowserEngine for CdpBrowserEngine {
+    async fn start(&self) -> BotResult<()> {
+        let _start_guard = self.start_lock.lock().await;
+        self.start_locked().await
+    }
+
+    async fn stop(&self) -> BotResult<()> {
+        let _start_guard = self.start_lock.lock().await;
+        self.stop_locked().await;
+        if self.vnc_mode.swap(false, Ordering::SeqCst) {
+            stop_vnc_stack().await;
         }
         Ok(())
     }
@@ -653,6 +675,54 @@ impl BrowserEngine for CdpBrowserEngine {
     fn subscribe_frames(&self) -> broadcast::Receiver<ScreencastFrame> {
         self.frame_tx.subscribe()
     }
+
+    async fn set_vnc_mode(&self, enabled: bool) -> BotResult<bool> {
+        let _start_guard = self.start_lock.lock().await;
+        let current = self.vnc_mode.load(Ordering::SeqCst);
+        if current == enabled && self.is_cdp_alive().await {
+            return Ok(enabled);
+        }
+        if enabled && !vnc_binaries_available() {
+            return Ok(false);
+        }
+
+        // Preserve currently open tab URLs across the headless <-> headful restart.
+        let saved_urls: Vec<String> = self
+            .list_tabs()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.url)
+            .filter(|u| !u.is_empty() && u != "about:blank")
+            .collect();
+
+        info!(
+            "Switching browser mode: {} -> {} (preserving {} tab URLs)",
+            if current { "vnc-headful" } else { "headless" },
+            if enabled { "vnc-headful" } else { "headless" },
+            saved_urls.len()
+        );
+
+        self.stop_locked().await;
+        if !enabled {
+            stop_vnc_stack().await;
+        }
+        self.vnc_mode.store(enabled, Ordering::SeqCst);
+        self.start_locked().await?;
+
+        if !saved_urls.is_empty() {
+            if let Ok(tabs) = self.list_tabs().await {
+                if let Some(first) = tabs.first() {
+                    let _ = self.navigate(&first.id, &saved_urls[0]).await;
+                }
+                for url in saved_urls.iter().skip(1) {
+                    let _ = self.new_tab(Some(url)).await;
+                }
+            }
+        }
+
+        Ok(enabled)
+    }
 }
 
 impl Drop for CdpBrowserEngine {
@@ -665,11 +735,26 @@ impl Drop for CdpBrowserEngine {
     }
 }
 
-async fn ensure_vnc_stack() -> bool {
-    let has_vnc = find_in_path("Xtigervnc").is_some()
+fn vnc_binaries_available() -> bool {
+    find_in_path("Xtigervnc").is_some()
         && find_in_path("websockify").is_some()
-        && Path::new("/usr/share/novnc").is_dir();
-    if !has_vnc {
+        && Path::new("/usr/share/novnc").is_dir()
+}
+
+async fn stop_vnc_stack() {
+    for pattern in ["websockify.*7693", "openbox", "Xtigervnc.*:99"] {
+        let _ = Command::new("pkill")
+            .args(["-f", pattern])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+}
+
+async fn ensure_vnc_stack() -> bool {
+    if !vnc_binaries_available() {
         return false;
     }
 
