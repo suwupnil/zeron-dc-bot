@@ -93,6 +93,7 @@ pub fn browser_router(engine: Arc<dyn BrowserEngine>) -> Router {
         .route("/api/tabs/{id}/select", post(select_tab_handler))
         .route("/api/navigate", post(navigate_handler))
         .route("/api/nav/{action}", post(nav_action_handler))
+        .route("/browser-ws", get(ws_handler))
         .route("/ws", get(ws_handler))
         .with_state(state)
 }
