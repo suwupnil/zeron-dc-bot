@@ -359,6 +359,7 @@ async fn audio_ws_handler(ws: WebSocketUpgrade) -> Response {
 
 async fn stream_pulse_audio(mut ws: WebSocket) {
     let mut child = match Command::new("parec")
+        .env("PULSE_SERVER", "tcp:127.0.0.1:4713")
         .args([
             "-d",
             "sidnorez_sink.monitor",

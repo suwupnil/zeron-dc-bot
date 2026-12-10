@@ -304,6 +304,7 @@ impl CdpBrowserEngine {
             .to_ascii_lowercase();
         if vnc_active {
             cmd.env("DISPLAY", ":99")
+                .env("PULSE_SERVER", "tcp:127.0.0.1:4713")
                 .env("PULSE_SINK", "sidnorez_sink")
                 .arg("--start-maximized");
         } else {
@@ -696,24 +697,40 @@ async fn ensure_vnc_stack() -> bool {
     }
 
     if find_in_path("pulseaudio").is_some() && find_in_path("pactl").is_some() {
-        let check_ok = Command::new("pulseaudio")
-            .arg("--check")
+        let pulse_tcp = "tcp:127.0.0.1:4713";
+        let tcp_ok = Command::new("pactl")
+            .env("PULSE_SERVER", pulse_tcp)
+            .args(["list", "short", "sinks"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await
             .is_ok_and(|s| s.success());
-        if !check_ok {
+        if !tcp_ok {
             let _ = Command::new("pulseaudio")
-                .args(["--start", "--exit-idle-time=-1"])
+                .arg("--kill")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
                 .await;
+            let _ = Command::new("pulseaudio")
+                .args([
+                    "--start",
+                    "--exit-idle-time=-1",
+                    "-L",
+                    "module-native-protocol-tcp auth-ip-acl=127.0.0.1",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         let sinks_out = Command::new("pactl")
+            .env("PULSE_SERVER", pulse_tcp)
             .args(["list", "short", "sinks"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -724,6 +741,7 @@ async fn ensure_vnc_stack() -> bool {
             .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("sidnorez_sink"));
         if !has_sink {
             let _ = Command::new("pactl")
+                .env("PULSE_SERVER", pulse_tcp)
                 .args([
                     "load-module",
                     "module-null-sink",
