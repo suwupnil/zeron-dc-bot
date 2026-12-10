@@ -18,6 +18,17 @@
       content="Steel is an open-source browser API purpose-built for AI agents, offering browser control, data extraction, and session management capabilities."
     />
     <title>Steel | Open-source Headless Browser API</title>
+    <script>
+      // Minimal Discord Embedded App SDK IPC handshake so Discord reveals the Activity iframe.
+      (function initDiscordIpc() {
+        if (window.parent && window.parent !== window) {
+          var frameId = new URLSearchParams(window.location.search).get("frame_id") || "sidnorez-browser";
+          try {
+            window.parent.postMessage([0, { v: 1, encoding: "json", frame_id: frameId }], "*");
+          } catch (_) {}
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
