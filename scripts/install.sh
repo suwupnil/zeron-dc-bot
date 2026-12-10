@@ -669,7 +669,7 @@ if command -v npm &>/dev/null; then
         if ! command -v Xtigervnc &>/dev/null || [ ! -f /usr/share/novnc/vnc_lite.html ]; then
             echo "Installing TigerVNC, noVNC, websockify, and openbox for /browser..."
             run_as_root apt-get update -qq || true
-            run_as_root apt-get install -y tigervnc-standalone-server novnc websockify openbox || true
+            run_as_root apt-get install -y tigervnc-standalone-server novnc websockify openbox pulseaudio pulseaudio-utils xclip || true
         fi
     fi
 else

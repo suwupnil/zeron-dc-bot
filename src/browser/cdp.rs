@@ -303,7 +303,9 @@ impl CdpBrowserEngine {
             .unwrap_or("")
             .to_ascii_lowercase();
         if vnc_active {
-            cmd.env("DISPLAY", ":99").arg("--start-maximized");
+            cmd.env("DISPLAY", ":99")
+                .env("PULSE_SINK", "sidnorez_sink")
+                .arg("--start-maximized");
         } else {
             if !bin_name.contains("headless-shell") {
                 cmd.arg("--headless=new");
@@ -691,6 +693,49 @@ async fn ensure_vnc_stack() -> bool {
             .stderr(Stdio::null())
             .spawn();
         tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    if find_in_path("pulseaudio").is_some() && find_in_path("pactl").is_some() {
+        let check_ok = Command::new("pulseaudio")
+            .arg("--check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !check_ok {
+            let _ = Command::new("pulseaudio")
+                .args(["--start", "--exit-idle-time=-1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        let sinks_out = Command::new("pactl")
+            .args(["list", "short", "sinks"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+        let has_sink = sinks_out
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("sidnorez_sink"));
+        if !has_sink {
+            let _ = Command::new("pactl")
+                .args([
+                    "load-module",
+                    "module-null-sink",
+                    "sink_name=sidnorez_sink",
+                    "sink_properties=device.description=Sidnorez_Audio",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
     }
 
     true

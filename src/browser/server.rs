@@ -7,10 +7,12 @@ use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use futures::{SinkExt, StreamExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
+use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::browser::engine::BrowserEngine;
@@ -62,6 +64,102 @@ const NOVNC_WRAPPER_HTML: &str = r#"<!doctype html>
         vncParams.set("path", wsPath);
 
         document.getElementById("vnc").src = prefix + "/vnc.html?" + vncParams.toString();
+
+        // --- 1. Live PulseAudio WebSocket player (48kHz stereo float32le) ---
+        var audioCtx = null;
+        var nextPlayTime = 0;
+        var audioStarted = false;
+
+        function ensureAudio() {
+          if (!audioCtx) {
+            var AC = window.AudioContext || window.webkitAudioContext;
+            if (AC) audioCtx = new AC({ sampleRate: 48000 });
+          }
+          if (audioCtx && audioCtx.state === "suspended") {
+            audioCtx.resume().catch(function () {});
+          }
+          if (!audioStarted) {
+            audioStarted = true;
+            connectAudioWs();
+          }
+        }
+
+        function connectAudioWs() {
+          var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+          var wsUrl = proto + window.location.host + prefix + "/audio-ws";
+          var ws = new WebSocket(wsUrl);
+          ws.binaryType = "arraybuffer";
+          ws.onmessage = function (ev) {
+            if (!audioCtx || audioCtx.state !== "running") return;
+            var buf = ev.data;
+            if (!(buf instanceof ArrayBuffer) || buf.byteLength < 8) return;
+            var alignedLen = buf.byteLength - (buf.byteLength % 8);
+            var f32 = new Float32Array(buf, 0, alignedLen / 4);
+            var frames = f32.length / 2;
+            if (frames <= 0) return;
+            var audioBuf = audioCtx.createBuffer(2, frames, 48000);
+            var left = audioBuf.getChannelData(0);
+            var right = audioBuf.getChannelData(1);
+            for (var i = 0; i < frames; i++) {
+              left[i] = f32[i * 2];
+              right[i] = f32[i * 2 + 1];
+            }
+            var src = audioCtx.createBufferSource();
+            src.buffer = audioBuf;
+            src.connect(audioCtx.destination);
+            var now = audioCtx.currentTime;
+            if (nextPlayTime < now || nextPlayTime > now + 0.35) {
+              nextPlayTime = now + 0.04;
+            }
+            src.start(nextPlayTime);
+            nextPlayTime += audioBuf.duration;
+          };
+          ws.onclose = function () {
+            setTimeout(connectAudioWs, 2000);
+          };
+        }
+
+        // --- 2. Host Clipboard -> X11 Clipboard sync for Ctrl+V ---
+        var lastClip = null;
+        function syncClipboardToRemote() {
+          if (!navigator.clipboard || !navigator.clipboard.readText) return;
+          navigator.clipboard.readText().then(function (txt) {
+            if (typeof txt !== "string" || txt === lastClip) return;
+            lastClip = txt;
+            fetch(prefix + "/clipboard", {
+              method: "POST",
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+              body: txt
+            }).catch(function () {});
+          }).catch(function () {});
+        }
+
+        var vncFrame = document.getElementById("vnc");
+        vncFrame.addEventListener("load", function () {
+          try {
+            var cw = vncFrame.contentWindow;
+            var doc = cw.document;
+            ["pointerdown", "keydown", "focus"].forEach(function (evt) {
+              cw.addEventListener(evt, function () {
+                ensureAudio();
+                syncClipboardToRemote();
+              }, true);
+            });
+            doc.addEventListener("paste", function (e) {
+              var txt = e.clipboardData && e.clipboardData.getData("text/plain");
+              if (typeof txt === "string" && txt.length > 0) {
+                lastClip = txt;
+                fetch(prefix + "/clipboard", {
+                  method: "POST",
+                  headers: { "Content-Type": "text/plain; charset=utf-8" },
+                  body: txt
+                }).catch(function () {});
+              }
+            }, true);
+          } catch (_) {}
+        });
+        window.addEventListener("pointerdown", function () { ensureAudio(); syncClipboardToRemote(); }, true);
+        window.addEventListener("focus", syncClipboardToRemote);
       })();
     </script>
   </body>
@@ -94,6 +192,8 @@ pub fn browser_router(engine: Arc<dyn BrowserEngine>) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/websockify", get(websockify_ws_handler))
+        .route("/audio-ws", get(audio_ws_handler))
+        .route("/clipboard", post(clipboard_post_handler))
         .fallback(novnc_asset_fallback)
         .with_state(state)
 }
@@ -251,6 +351,85 @@ async fn proxy_websockify(state: BrowserUiState, client_ws: WebSocket) {
         _ = u2c => {},
         _ = keep_browser_alive => {},
     }
+}
+
+async fn audio_ws_handler(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(stream_pulse_audio)
+}
+
+async fn stream_pulse_audio(mut ws: WebSocket) {
+    let mut child = match Command::new("parec")
+        .args([
+            "-d",
+            "sidnorez_sink.monitor",
+            "--format=float32le",
+            "--rate=48000",
+            "--channels=2",
+            "--latency-msec=40",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Failed to start parec for browser audio: {}", e);
+            return;
+        }
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        return;
+    };
+    let mut buf = vec![0u8; 4096];
+    loop {
+        tokio::select! {
+            read_res = stdout.read(&mut buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if ws.send(WsMsg::Binary(buf[..n].to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            msg = ws.recv() => {
+                match msg {
+                    None | Some(Err(_)) | Some(Ok(WsMsg::Close(_))) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = child.kill().await;
+}
+
+async fn clipboard_post_handler(body: String) -> StatusCode {
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = match Command::new("xclip")
+        .args(["-selection", "clipboard", "-i"])
+        .env("DISPLAY", ":99")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Failed to spawn xclip: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let _ = child.wait().await;
+    StatusCode::NO_CONTENT
 }
 
 async fn novnc_asset_fallback(
