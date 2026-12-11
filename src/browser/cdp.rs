@@ -257,6 +257,10 @@ impl CdpBrowserEngine {
 
 impl CdpBrowserEngine {
     async fn start_locked(&self) -> BotResult<()> {
+        self.start_locked_with_urls(&[]).await
+    }
+
+    async fn start_locked_with_urls(&self, initial_urls: &[String]) -> BotResult<()> {
         if self.is_cdp_alive().await {
             return Ok(());
         }
@@ -324,9 +328,15 @@ impl CdpBrowserEngine {
             .arg("--disable-dev-shm-usage")
             .arg("--disable-gpu")
             .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("about:blank")
-            .stdin(Stdio::null())
+            .arg("--no-default-browser-check");
+        if initial_urls.is_empty() {
+            cmd.arg("about:blank");
+        } else {
+            for url in initial_urls {
+                cmd.arg(url);
+            }
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
@@ -571,18 +581,7 @@ impl BrowserEngine for CdpBrowserEngine {
                 stop_vnc_stack().await;
             }
             self.vnc_mode.store(enabled, Ordering::SeqCst);
-            self.start_locked().await?;
-        }
-
-        if !saved_urls.is_empty() {
-            if let Ok(tabs) = self.list_tabs().await {
-                if let Some(first) = tabs.first() {
-                    let _ = self.navigate(&first.id, &saved_urls[0]).await;
-                }
-                for url in saved_urls.iter().skip(1) {
-                    let _ = self.new_tab(Some(url)).await;
-                }
-            }
+            self.start_locked_with_urls(&saved_urls).await?;
         }
 
         Ok(enabled)
