@@ -421,19 +421,27 @@ impl RigNativeBackend {
     }
 
     async fn fetch_session_records(&self, session: &SessionData) -> BotResult<Vec<MessageRecord>> {
-        let mut records = self
+        let own_records = self
             .db
             .get_chat_history(&session.chat_id, MAX_HISTORY_FETCH)
             .await?;
 
-        if records.is_empty() {
+        let own_has_summary = own_records.iter().any(|r| r.role == "summary");
+        let mut records = Vec::new();
+        if !own_has_summary {
             if let Some(ref parent_chat_id) = session.parent_chat_id {
-                records = self
+                let parent_records = self
                     .db
                     .get_chat_history(parent_chat_id, MAX_HISTORY_FETCH)
                     .await?;
+                let (parent_summary, parent_tail) = Self::slice_after_latest_summary(&parent_records);
+                if let Some(s) = parent_summary {
+                    records.push(s.clone());
+                }
+                records.extend(parent_tail.into_iter().cloned());
             }
         }
+        records.extend(own_records);
 
         if records.is_empty() && session.origin == SessionOrigin::Tag {
             records = self
@@ -723,12 +731,42 @@ impl RigNativeBackend {
         workspace_root: &std::path::Path,
         has_workspace: bool,
     ) -> String {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let utc_str = serenity::model::Timestamp::from_unix_timestamp(now_secs)
+            .map(|t| t.to_string())
+            .unwrap_or_else(|_| now_secs.to_string());
+        let ist_str = serenity::model::Timestamp::from_unix_timestamp(now_secs + 19_800)
+            .map(|t| t.to_string().replace('Z', "+05:30"))
+            .unwrap_or_else(|_| String::new());
+        let time_line = format!(
+            "Current Time: {} UTC ({} IST, unix: {})",
+            utc_str, ist_str, now_secs
+        );
+        let side_chat_line = if session.kind == "side" {
+            let parent_ch = session
+                .parent_channel_id
+                .map(|id| format!("<#{}> ({})", id, id))
+                .unwrap_or_else(|| "unknown".to_string());
+            let parent_sid = session.parent_chat_id.as_deref().unwrap_or("unknown");
+            format!(
+                "\nSession Kind: **Side chat thread** (forked from parent channel {}, parent session `{}`). You have the parent channel's conversation context above; keep your focus on this side-chat thread without polluting the main channel.",
+                parent_ch, parent_sid
+            )
+        } else {
+            String::new()
+        };
         let discord_context = match session.guild_id {
             Some(gid) => format!(
-                "Discord Guild ID: {}\nDiscord Channel ID: {}",
-                gid, session.channel_id
+                "Discord Guild ID: {}\nDiscord Channel ID: {}\n{}{}",
+                gid, session.channel_id, time_line, side_chat_line
             ),
-            None => format!("Discord Channel ID: {}", session.channel_id),
+            None => format!(
+                "Discord Channel ID: {}\n{}{}",
+                session.channel_id, time_line, side_chat_line
+            ),
         };
         let base_prompt = if has_workspace {
             format!(
@@ -774,7 +812,8 @@ impl RigNativeBackend {
              - `chrome-devtools`: Real Chromium web browser automation (`navigate_page`, `click`, `fill`, `take_screenshot`, `take_snapshot`, `evaluate_script`, `list_pages`, `new_page`, etc.) sharing the `/browser` tab session and persistent profile.\n\
              - `magpie-web-search`: Live `web_search` and `web_fetch`.\n\
              - `magpie-image`: `generate_image`, `generate_video`, `generation_result`.\n\
-             - `sidnorez-discord-control`: Discord guild/channel/member tools (`discord_find_user`, `discord_update_member_nickname`, `discord_update_bot_profile`, `discord_send_dm`, `discord_open_localhost_preview`, `discord_create_automation`, etc.)."
+             - `sidnorez-discord-control`: Discord guild/channel/member tools (`discord_find_user`, `discord_update_member_nickname`, `discord_update_bot_profile`, `discord_send_dm`, `discord_open_localhost_preview`, `discord_create_automation`, `discord_list_automations`, `discord_cancel_automation`, etc.).\n\
+             **Scheduling / Events Rule:** To create, list, or cancel a scheduled reminder, recurring task, or Discord Scheduled Event, ALWAYS call `discord_create_automation` / `discord_list_automations` / `discord_cancel_automation` directly using the exact `Discord Channel ID` and `Discord Guild ID` above. NEVER load an `automation` skill and NEVER claim a schedule was created without observing `automation_id` in the tool response."
                 .to_string(),
         );
 

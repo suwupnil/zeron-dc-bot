@@ -178,9 +178,14 @@ pub fn parse_schedule_spec(
         now_secs.saturating_add(dur)
     } else if let Ok(unix_val) = time_trim.parse::<u64>() {
         unix_val
+    } else if let Some((ts, inferred_interval)) = parse_wall_clock_time(time_trim, now_secs) {
+        if interval_secs.is_none() {
+            interval_secs = inferred_interval;
+        }
+        ts
     } else {
         return Err(format!(
-            "Could not understand time '{}'. Examples: 'in 10m', 'every 1h', 'tomorrow', or '2026-12-03T20:00:00Z'.",
+            "Could not understand time '{}'. Examples: 'in 10m', 'every 1h', '8am IST', 'tomorrow', or '2026-12-03T20:00:00Z'.",
             time_trim
         ));
     };
@@ -192,6 +197,82 @@ pub fn parse_schedule_spec(
         "once".to_string()
     };
     Ok((clamped_run, kind, interval_secs))
+}
+
+/// Parses natural wall-clock times like `"8am IST"`, `"8:00 AM IST"`, `"everyday at 8am IST"`,
+/// `"20:30 UTC"`, returning `(next_unix_secs, optional_inferred_interval_secs)`.
+fn parse_wall_clock_time(raw: &str, now_secs: u64) -> Option<(u64, Option<u64>)> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let inferred_interval = if lower.contains("everyday")
+        || lower.contains("every day")
+        || lower.contains("daily")
+    {
+        Some(86_400)
+    } else if lower.contains("weekly") {
+        Some(604_800)
+    } else {
+        None
+    };
+
+    // Timezone offset in seconds (default UTC = 0; IST = +05:30 = 19800s).
+    let tz_offset_secs: i64 = if lower.contains("ist") {
+        19_800
+    } else if lower.contains("pst") {
+        -28_800
+    } else if lower.contains("est") {
+        -18_000
+    } else {
+        0
+    };
+
+    // Extract the first token/pair containing digits (e.g. "8am", "8:00", "20:30")
+    let cleaned = lower
+        .replace("everyday", " ")
+        .replace("every day", " ")
+        .replace("daily", " ")
+        .replace("weekly", " ")
+        .replace("ist", " ")
+        .replace("utc", " ")
+        .replace("gmt", " ")
+        .replace("pst", " ")
+        .replace("est", " ")
+        .replace("at", " ");
+    let compact: String = cleaned.split_whitespace().collect();
+    if compact.is_empty() {
+        return None;
+    }
+
+    let is_pm = compact.ends_with("pm");
+    let is_am = compact.ends_with("am");
+    let num_part = compact
+        .trim_end_matches("am")
+        .trim_end_matches("pm");
+    let (mut hour, minute): (u32, u32) = if let Some((h_s, m_s)) = num_part.split_once(':') {
+        (h_s.parse().ok()?, m_s.parse().ok()?)
+    } else {
+        (num_part.parse().ok()?, 0)
+    };
+    if minute >= 60 {
+        return None;
+    }
+    if is_pm && hour < 12 {
+        hour += 12;
+    } else if is_am && hour == 12 {
+        hour = 0;
+    }
+    if hour >= 24 {
+        return None;
+    }
+
+    let local_now = (now_secs as i64) + tz_offset_secs;
+    let secs_in_day: i64 = 86_400;
+    let local_day_start = local_now.div_euclid(secs_in_day) * secs_in_day;
+    let mut target_local = local_day_start + (hour as i64) * 3600 + (minute as i64) * 60;
+    if target_local <= local_now {
+        target_local += secs_in_day;
+    }
+    let target_utc = (target_local - tz_offset_secs).max(0) as u64;
+    Some((target_utc, inferred_interval))
 }
 
 pub fn auto_title_from_action(action: &str) -> String {
@@ -558,5 +639,19 @@ mod tests {
         assert_eq!(next3, now + 86_400);
         assert_eq!(kind3, "recurring");
         assert_eq!(interval3, Some(86_400));
+
+        // 8am IST = 02:30 UTC
+        let (next4, kind4, interval4) =
+            parse_schedule_spec("8am IST", Some("daily"), now).unwrap();
+        assert_eq!(kind4, "recurring");
+        assert_eq!(interval4, Some(86_400));
+        assert!(next4 > now && next4 <= now + 86_400);
+        assert_eq!((next4 % 86_400), 2 * 3600 + 30 * 60);
+
+        let (next5, kind5, interval5) =
+            parse_schedule_spec("everyday at 8:00 AM IST", None, now).unwrap();
+        assert_eq!(kind5, "recurring");
+        assert_eq!(interval5, Some(86_400));
+        assert_eq!(next5, next4);
     }
 }

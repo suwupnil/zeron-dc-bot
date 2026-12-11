@@ -662,7 +662,7 @@ pub struct CreateAutomationParams {
     #[serde(default, deserialize_with = "de_opt_snowflake")]
     #[schemars(with = "Option<String>")]
     pub creator_user_id: Option<u64>,
-    /// When to run (e.g. 'in 10m', 'every 1h', 'tomorrow', or RFC-3339 timestamp).
+    /// When to run (e.g. 'in 10m', 'every 1h', '8am IST', 'everyday at 8:00 AM IST', 'tomorrow', or RFC-3339 timestamp).
     pub time: String,
     /// Optional frequency: 'once', 'hourly', 'daily', 'weekly', or duration like 'every 30m'.
     pub frequency: Option<String>,
