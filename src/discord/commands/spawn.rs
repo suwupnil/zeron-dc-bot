@@ -204,6 +204,7 @@ pub async fn autocomplete(
                     let name = entry.file_name().to_string_lossy().to_string();
 
                     if !name.starts_with('.')
+                        && path_str.chars().count() <= 100
                         && (current_input.is_empty()
                             || path_str
                                 .to_lowercase()

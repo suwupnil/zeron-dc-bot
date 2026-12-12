@@ -291,7 +291,10 @@ async fn proxy_websockify(state: BrowserUiState, client_ws: WebSocket) {
     let (upstream_ws, _) = match tokio_tungstenite::connect_async(req).await {
         Ok(pair) => pair,
         Err(e) => {
-            warn!("Failed to connect to local websockify on 127.0.0.1:7693: {}", e);
+            warn!(
+                "Failed to connect to local websockify on 127.0.0.1:7693: {}",
+                e
+            );
             return;
         }
     };
@@ -437,12 +440,10 @@ async fn novnc_asset_fallback(
     State(state): State<BrowserUiState>,
     uri: axum::http::Uri,
 ) -> Response {
-    let path_and_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    static NOVNC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let target = format!("http://127.0.0.1:7693{}", path_and_query);
-    let client = reqwest::Client::new();
+    let client = NOVNC_CLIENT.get_or_init(reqwest::Client::new);
     let resp = match client.get(&target).send().await {
         Ok(r) => Ok(r),
         Err(_) if std::path::Path::new("/usr/share/novnc/vnc.html").is_file() => {

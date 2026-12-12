@@ -108,14 +108,8 @@ impl DecisionClient {
         }
     }
 
-    /// Evaluate using Cloudflare Clef decision model native API format (state + typed questions).
-    pub async fn evaluate_with_clef(
-        &self,
-        messages_context: &[(&str, &str)],
-        latest_message: &str,
-        media_summary: Option<&str>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let url = if let Some(ref ep) = self.endpoint {
+    fn cloudflare_url(&self) -> String {
+        if let Some(ref ep) = self.endpoint {
             ep.clone()
         } else {
             let acct = self.account_id.as_deref().unwrap_or_default();
@@ -123,14 +117,19 @@ impl DecisionClient {
                 "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{}",
                 acct, self.model
             )
-        };
+        }
+    }
 
+    fn format_context_and_latest(
+        messages_context: &[(&str, &str)],
+        latest_message: &str,
+        media_summary: Option<&str>,
+    ) -> (String, String) {
         let mut formatted_context = String::new();
         for (author, text) in messages_context {
             formatted_context.push_str(&format!("{}: {}\n", author, text));
         }
 
-        // Format latest message with media summary if present (e.g. "[user sent 2 images, 1 voice note]")
         let latest_part = match media_summary {
             Some(media) if !media.trim().is_empty() => {
                 let m = media.trim();
@@ -151,6 +150,20 @@ impl DecisionClient {
             }
             _ => latest_message.trim().to_string(),
         };
+
+        (formatted_context, latest_part)
+    }
+
+    /// Evaluate using Cloudflare Clef decision model native API format (state + typed questions).
+    pub async fn evaluate_with_clef(
+        &self,
+        messages_context: &[(&str, &str)],
+        latest_message: &str,
+        media_summary: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let url = self.cloudflare_url();
+        let (formatted_context, latest_part) =
+            Self::format_context_and_latest(messages_context, latest_message, media_summary);
 
         let state = format!(
             "Recent channel text messages:\n{}\nLatest message:\n{}",
@@ -239,16 +252,8 @@ impl DecisionClient {
         summary: &str,
         details: Option<&str>,
     ) -> bool {
-        if self.is_configured() && self.model.contains("clef") {
-            let url = if let Some(ref ep) = self.endpoint {
-                ep.clone()
-            } else {
-                let acct = self.account_id.as_deref().unwrap_or_default();
-                format!(
-                    "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{}",
-                    acct, self.model
-                )
-            };
+        if self.is_configured() && self.model.to_ascii_lowercase().contains("clef") {
+            let url = self.cloudflare_url();
             let state = format!(
                 "Tool: {}\nSummary: {}\nDetails: {}",
                 tool_name,
@@ -299,41 +304,9 @@ impl DecisionClient {
         latest_message: &str,
         media_summary: Option<&str>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let url = if let Some(ref ep) = self.endpoint {
-            ep.clone()
-        } else {
-            let acct = self.account_id.as_deref().unwrap_or_default();
-            format!(
-                "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{}",
-                acct, self.model
-            )
-        };
-
-        let mut formatted_context = String::new();
-        for (author, text) in messages_context {
-            formatted_context.push_str(&format!("{}: {}\n", author, text));
-        }
-
-        let latest_part = match media_summary {
-            Some(media) if !media.trim().is_empty() => {
-                let m = media.trim();
-                let media_tag = if m.starts_with('[') && m.ends_with(']') {
-                    m.to_string()
-                } else if m.to_lowercase().starts_with("user sent") {
-                    format!("[{}]", m)
-                } else {
-                    format!("[user sent {}]", m)
-                };
-
-                let trimmed_msg = latest_message.trim();
-                if trimmed_msg.is_empty() {
-                    media_tag
-                } else {
-                    format!("{} {}", trimmed_msg, media_tag)
-                }
-            }
-            _ => latest_message.trim().to_string(),
-        };
+        let url = self.cloudflare_url();
+        let (formatted_context, latest_part) =
+            Self::format_context_and_latest(messages_context, latest_message, media_summary);
 
         let user_prompt = format!(
             "Recent channel text messages:\n{}\n\nLatest message: \"{}\"\nShould the AI bot respond? (YES/NO):",
@@ -435,14 +408,14 @@ impl DecisionClient {
         let dynamic_bot_name = bot_name.map(|n| n.to_lowercase());
 
         // 1. Direct address to the bot by name or alias (as words)
+        if let Some(ref name) = dynamic_bot_name {
+            if !name.is_empty() && lower.contains(name) {
+                return true;
+            }
+        }
         for word in lower.split(|c: char| !c.is_alphanumeric() && c != '@') {
             if GENERIC_BOT_NAMES.contains(&word) {
                 return true;
-            }
-            if let Some(ref name) = dynamic_bot_name {
-                if !name.is_empty() && (word == name || lower.contains(name)) {
-                    return true;
-                }
             }
         }
 

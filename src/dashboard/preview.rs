@@ -1,10 +1,53 @@
 use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, Request};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
+use std::sync::OnceLock;
 use tokio_tungstenite::tungstenite::Message as TungWsMsg;
+
+fn preview_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn build_upstream_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    incoming_headers: &HeaderMap,
+    body_bytes: &[u8],
+) -> reqwest::RequestBuilder {
+    let mut builder = client.request(method, url);
+    for (name, val) in incoming_headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "authorization"
+                | "connection"
+                | "content-length"
+                | "accept-encoding"
+                | "cf-connecting-ip"
+                | "cf-ray"
+        ) {
+            continue;
+        }
+        if let Ok(v) = val.to_str() {
+            builder = builder.header(name.as_str(), v);
+        }
+    }
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes.to_vec());
+    }
+    builder
+}
 
 pub async fn preview_root_handler(Path(port): Path<u16>, req: Request) -> Response {
     proxy_to_localhost(port, "", req).await
@@ -73,38 +116,20 @@ async fn proxy_to_localhost(port: u16, subpath: &str, req: Request) -> Response 
         }
     };
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = preview_http_client();
 
     let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
         Err(_) => return (StatusCode::BAD_REQUEST, "Unsupported HTTP method").into_response(),
     };
 
-    let mut builder = client.request(req_method, &target_url);
-    for (name, val) in incoming_headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "authorization"
-                | "connection"
-                | "content-length"
-                | "accept-encoding"
-                | "cf-connecting-ip"
-                | "cf-ray"
-        ) {
-            continue;
-        }
-        if let Ok(v) = val.to_str() {
-            builder = builder.header(name.as_str(), v);
-        }
-    }
-    if !body_bytes.is_empty() {
-        builder = builder.body(body_bytes.to_vec());
-    }
+    let builder = build_upstream_request(
+        client,
+        req_method.clone(),
+        &target_url,
+        &incoming_headers,
+        &body_bytes,
+    );
 
     let upstream = match builder.send().await {
         Ok(r) => r,
@@ -115,32 +140,13 @@ async fn proxy_to_localhost(port: u16, subpath: &str, req: Request) -> Response 
             } else {
                 format!("http://[::1]:{}/{}{}", port, clean_sub, query)
             };
-            let mut retry = client.request(
-                reqwest::Method::from_bytes(method.as_str().as_bytes())
-                    .unwrap_or(reqwest::Method::GET),
+            let retry = build_upstream_request(
+                client,
+                req_method,
                 &ipv6_url,
+                &incoming_headers,
+                &body_bytes,
             );
-            for (name, val) in incoming_headers.iter() {
-                let lower = name.as_str().to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "host"
-                        | "authorization"
-                        | "connection"
-                        | "content-length"
-                        | "accept-encoding"
-                        | "cf-connecting-ip"
-                        | "cf-ray"
-                ) {
-                    continue;
-                }
-                if let Ok(v) = val.to_str() {
-                    retry = retry.header(name.as_str(), v);
-                }
-            }
-            if !body_bytes.is_empty() {
-                retry = retry.body(body_bytes.to_vec());
-            }
             match retry.send().await {
                 Ok(r) => r,
                 Err(_) => {

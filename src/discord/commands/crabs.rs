@@ -80,7 +80,8 @@ async fn decompose_task_with_magpie(
          No markdown fences or extra commentary."
     );
 
-    let mut req = reqwest::Client::new()
+    let mut req = state
+        .http_client
         .post(url)
         .timeout(Duration::from_secs(25))
         .json(&serde_json::json!({
@@ -172,7 +173,8 @@ async fn synthesize_results_with_magpie(
          Do not use markdown pipe tables.";
     let user_msg = format!("Original Task: {task}\n\nSubagent Findings:\n{joined}");
 
-    let mut req = reqwest::Client::new()
+    let mut req = state
+        .http_client
         .post(url)
         .timeout(Duration::from_secs(40))
         .json(&serde_json::json!({

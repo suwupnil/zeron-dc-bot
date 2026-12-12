@@ -127,7 +127,17 @@ impl MessageChunker {
                 }
                 let mut start = 0;
                 while start < line.len() {
-                    let end = std::cmp::min(start + max_len, line.len());
+                    let mut end = std::cmp::min(start + max_len, line.len());
+                    while end > start && !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    if end == start {
+                        // max_len < 4 and landed inside a multi-byte char: advance to next char boundary
+                        end = start + 1;
+                        while end < line.len() && !line.is_char_boundary(end) {
+                            end += 1;
+                        }
+                    }
                     chunks.push(line[start..end].to_string());
                     start = end;
                 }
@@ -257,5 +267,13 @@ mod tests {
         let text = "First line\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\nLast line";
         let chunks = MessageChunker::split_message(text, 40);
         assert!(chunks.len() >= 2);
+    }
+
+    #[test]
+    fn test_split_long_multibyte_utf8_line_does_not_panic() {
+        let text = "🦀".repeat(30); // 120 bytes, 4 bytes per emoji
+        let chunks = MessageChunker::split_message(&text, 10);
+        assert_eq!(chunks.concat(), text);
+        assert!(chunks.iter().all(|c| c.len() <= 10));
     }
 }

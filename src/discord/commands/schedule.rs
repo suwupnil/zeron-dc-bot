@@ -203,16 +203,14 @@ pub fn parse_schedule_spec(
 /// `"20:30 UTC"`, returning `(next_unix_secs, optional_inferred_interval_secs)`.
 fn parse_wall_clock_time(raw: &str, now_secs: u64) -> Option<(u64, Option<u64>)> {
     let lower = raw.trim().to_ascii_lowercase();
-    let inferred_interval = if lower.contains("everyday")
-        || lower.contains("every day")
-        || lower.contains("daily")
-    {
-        Some(86_400)
-    } else if lower.contains("weekly") {
-        Some(604_800)
-    } else {
-        None
-    };
+    let inferred_interval =
+        if lower.contains("everyday") || lower.contains("every day") || lower.contains("daily") {
+            Some(86_400)
+        } else if lower.contains("weekly") {
+            Some(604_800)
+        } else {
+            None
+        };
 
     // Timezone offset in seconds (default UTC = 0; IST = +05:30 = 19800s).
     let tz_offset_secs: i64 = if lower.contains("ist") {
@@ -244,9 +242,7 @@ fn parse_wall_clock_time(raw: &str, now_secs: u64) -> Option<(u64, Option<u64>)>
 
     let is_pm = compact.ends_with("pm");
     let is_am = compact.ends_with("am");
-    let num_part = compact
-        .trim_end_matches("am")
-        .trim_end_matches("pm");
+    let num_part = compact.trim_end_matches("am").trim_end_matches("pm");
     let (mut hour, minute): (u32, u32) = if let Some((h_s, m_s)) = num_part.split_once(':') {
         (h_s.parse().ok()?, m_s.parse().ok()?)
     } else {
@@ -641,8 +637,7 @@ mod tests {
         assert_eq!(interval3, Some(86_400));
 
         // 8am IST = 02:30 UTC
-        let (next4, kind4, interval4) =
-            parse_schedule_spec("8am IST", Some("daily"), now).unwrap();
+        let (next4, kind4, interval4) = parse_schedule_spec("8am IST", Some("daily"), now).unwrap();
         assert_eq!(kind4, "recurring");
         assert_eq!(interval4, Some(86_400));
         assert!(next4 > now && next4 <= now + 86_400);

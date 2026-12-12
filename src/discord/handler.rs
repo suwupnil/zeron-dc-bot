@@ -127,9 +127,8 @@ impl Handler {
     }
 }
 
-fn format_author_label(msg: &Message) -> String {
-    let display = msg
-        .member
+fn resolve_display_name(msg: &Message) -> &str {
+    msg.member
         .as_ref()
         .and_then(|m| m.nick.as_deref())
         .filter(|s| !s.trim().is_empty())
@@ -139,13 +138,39 @@ fn format_author_label(msg: &Message) -> String {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
         })
-        .unwrap_or(&msg.author.name);
+        .unwrap_or(&msg.author.name)
+}
+
+fn format_author_label(msg: &Message) -> String {
+    let display = resolve_display_name(msg);
     format!(
         "{} (@{}, id: {})",
         display,
         msg.author.name,
         msg.author.id.get()
     )
+}
+
+fn format_thinking_lines(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut formatted = String::new();
+    let mut last_blank = false;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            if !last_blank && !formatted.is_empty() {
+                formatted.push('\n');
+                last_blank = true;
+            }
+        } else {
+            formatted.push_str(&format!("-# {}\n", l));
+            last_blank = false;
+        }
+    }
+    formatted
 }
 
 async fn sync_discord_identity(
@@ -862,8 +887,6 @@ impl EventHandler for Handler {
             media_summary = format_media_summary(&attachments);
             is_mentioned = batch.is_mentioned;
             is_explicit = batch.is_explicit;
-            let grouped_content_owned_ref = content;
-            let _ = grouped_content_owned_ref;
             grouped_content_owned = batch.texts.join("\n");
             grouped_content_owned.as_str()
         } else {
@@ -919,19 +942,7 @@ impl EventHandler for Handler {
                     (true, None) => String::new(),
                 };
                 if !missed_content.is_empty() {
-                    let display = msg
-                        .member
-                        .as_ref()
-                        .and_then(|m| m.nick.as_deref())
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            msg.author
-                                .global_name
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                        })
-                        .unwrap_or(&msg.author.name)
-                        .to_string();
+                    let display = resolve_display_name(&msg).to_string();
                     self.state
                         .push_missed_message(
                             channel_id,
@@ -1033,6 +1044,7 @@ impl EventHandler for Handler {
                         .author
                         .global_name
                         .as_deref()
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&ref_msg.author.name),
                     ref_msg.author.name,
                     ref_msg.author.id.get(),
@@ -1101,24 +1113,7 @@ impl EventHandler for Handler {
                 streamed: &mut bool,
             ) {
                 let raw = std::mem::take(buf);
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return;
-                }
-                let mut formatted = String::new();
-                let mut last_blank = false;
-                for line in trimmed.lines() {
-                    let l = line.trim();
-                    if l.is_empty() {
-                        if !last_blank && !formatted.is_empty() {
-                            formatted.push('\n');
-                            last_blank = true;
-                        }
-                    } else {
-                        formatted.push_str(&format!("-# {}\n", l));
-                        last_blank = false;
-                    }
-                }
+                let formatted = format_thinking_lines(&raw);
                 if formatted.trim().is_empty() {
                     return;
                 }
@@ -1284,21 +1279,12 @@ impl EventHandler for Handler {
                 let mut full_output = String::new();
                 if is_spawn_origin && !streamed_thinking {
                     if let Some(ref reasoning) = reasoning_opt {
-                        let mut last_blank = false;
-                        for line in reasoning.lines() {
-                            let l = line.trim();
-                            if l.is_empty() {
-                                if !last_blank && !full_output.is_empty() {
-                                    full_output.push('\n');
-                                    last_blank = true;
-                                }
-                            } else {
-                                full_output.push_str(&format!("-# {}\n", l));
-                                last_blank = false;
+                        let formatted = format_thinking_lines(reasoning);
+                        if !formatted.is_empty() {
+                            full_output.push_str(&formatted);
+                            if !full_output.ends_with("\n\n") {
+                                full_output.push('\n');
                             }
-                        }
-                        if !full_output.ends_with("\n\n") {
-                            full_output.push('\n');
                         }
                     }
                 }

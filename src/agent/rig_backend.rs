@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -244,22 +245,24 @@ impl HttpClientExt for MagpieHttpTransport {
 
 /// RAII guard to remove an active `CancellationToken` when a turn finishes or errors.
 struct CancellationGuard {
-    map: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    map: Arc<Mutex<HashMap<u64, (u64, CancellationToken)>>>,
     channel_id: u64,
-    token: CancellationToken,
+    turn_id: u64,
 }
 
 impl Drop for CancellationGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
-            if let Some(existing) = guard.get(&self.channel_id) {
-                if existing.is_cancelled() == self.token.is_cancelled() {
+            if let Some((existing_id, _)) = guard.get(&self.channel_id) {
+                if *existing_id == self.turn_id {
                     guard.remove(&self.channel_id);
                 }
             }
         }
     }
 }
+
+static NEXT_TURN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Native Rust AI agent backend powered by `rig-core` + `rig-agent` + Magpie `/v1`.
 #[derive(Clone)]
@@ -276,7 +279,7 @@ pub struct RigNativeBackend {
     browser: Option<crate::browser::BrowserManager>,
     mcp_endpoints: Vec<McpEndpointConfig>,
     enabled_mcp_by_channel: Arc<Mutex<HashMap<u64, HashSet<String>>>>,
-    active_cancellations: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    active_cancellations: Arc<Mutex<HashMap<u64, (u64, CancellationToken)>>>,
 }
 
 impl RigNativeBackend {
@@ -434,7 +437,8 @@ impl RigNativeBackend {
                     .db
                     .get_chat_history(parent_chat_id, MAX_HISTORY_FETCH)
                     .await?;
-                let (parent_summary, parent_tail) = Self::slice_after_latest_summary(&parent_records);
+                let (parent_summary, parent_tail) =
+                    Self::slice_after_latest_summary(&parent_records);
                 if let Some(s) = parent_summary {
                     records.push(s.clone());
                 }
@@ -525,7 +529,9 @@ impl RigNativeBackend {
             "{}/chat/completions",
             self.magpie.base_url().trim_end_matches('/')
         );
-        let mut req = reqwest::Client::new()
+        let mut req = self
+            .magpie
+            .http_client()
             .post(url)
             .timeout(Duration::from_secs(45))
             .json(&serde_json::json!({
@@ -1007,17 +1013,20 @@ impl RigNativeBackend {
 
         let cancel_token = CancellationToken::new();
         let _guard = if !is_scoped {
+            let turn_id = NEXT_TURN_ID.fetch_add(1, Ordering::Relaxed);
             let mut guard = self
                 .active_cancellations
                 .lock()
                 .map_err(|e| BotError::Rig(format!("Cancellation lock poisoned: {}", e)))?;
-            if let Some(prev) = guard.insert(session.channel_id, cancel_token.clone()) {
+            if let Some((_, prev)) =
+                guard.insert(session.channel_id, (turn_id, cancel_token.clone()))
+            {
                 prev.cancel();
             }
             Some(CancellationGuard {
                 map: Arc::clone(&self.active_cancellations),
                 channel_id: session.channel_id,
-                token: cancel_token.clone(),
+                turn_id,
             })
         } else {
             None
@@ -1473,7 +1482,7 @@ impl AgentBackend for RigNativeBackend {
             .active_cancellations
             .lock()
             .map_err(|e| BotError::Rig(format!("Cancellation lock poisoned: {}", e)))?;
-        if let Some(token) = guard.get(&session.channel_id) {
+        if let Some((_, token)) = guard.get(&session.channel_id) {
             token.cancel();
         }
         Ok(())

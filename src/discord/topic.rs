@@ -31,18 +31,12 @@ pub async fn get_available_skills_and_mcp(_state: &AppState) -> (Vec<String>, Ve
 
     // 2. Discover local filesystem skills
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let possible_skill_dirs = [
-        format!("{}/.gemini/antigravity-cli/builtin/skills", home),
-        format!("{}/.gemini/config/skills", home),
-        format!("{}/.hermes/hermes-agent/skills", home),
-        format!("{}/.sidnorez/skills", home),
-        format!("{}/.config/skills", home),
-        format!("{}/.codex/skills", home),
-        "./skills".to_string(),
-    ];
-
-    for dir in &possible_skill_dirs {
-        scan_skills_recursive(Path::new(dir), &mut skills_set, 0, 3);
+    let mut found_skills = BTreeMap::new();
+    for dir in &candidate_skill_dirs(&home) {
+        collect_skill_files_recursive(Path::new(dir), &mut found_skills, 0, 3);
+    }
+    for name in found_skills.into_keys() {
+        skills_set.insert(name);
     }
 
     // 3. Always include the embedded Discord Control MCP server
@@ -163,34 +157,6 @@ pub async fn sync_skills_to_db(db: &DbStore) -> BotResult<usize> {
         }
     }
     Ok(count)
-}
-
-fn scan_skills_recursive(
-    dir: &Path,
-    skills: &mut BTreeSet<String>,
-    depth: usize,
-    max_depth: usize,
-) {
-    if depth > max_depth || !dir.exists() || !dir.is_dir() {
-        return;
-    }
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            let sub_path = entry.path();
-            if sub_path.is_dir() {
-                if find_skill_file(&sub_path).is_some() {
-                    skills.insert(name);
-                } else {
-                    scan_skills_recursive(&sub_path, skills, depth + 1, max_depth);
-                }
-            }
-        }
-    }
 }
 
 fn discover_mcps_from_filesystem(home: &str, mcps: &mut BTreeSet<String>) {

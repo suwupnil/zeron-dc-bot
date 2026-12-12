@@ -354,7 +354,11 @@ impl CdpBrowserEngine {
                 info!(
                     "Browser engine started ({}, mode={}, CDP=127.0.0.1:{}, profile={})",
                     bin.display(),
-                    if vnc_active { "vnc-headful" } else { "headless" },
+                    if vnc_active {
+                        "vnc-headful"
+                    } else {
+                        "headless"
+                    },
                     self.cdp_port,
                     abs_profile.display()
                 );

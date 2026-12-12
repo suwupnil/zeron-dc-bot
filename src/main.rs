@@ -167,6 +167,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    info!("Zeron Discord Bridge Bot shutdown complete.");
+    info!("Sidnorez Discord Bridge Bot shutdown complete.");
     Ok(())
 }

@@ -195,6 +195,11 @@ impl MagpieClient {
         self.api_key.as_deref()
     }
 
+    /// Shared HTTP client with connection pooling.
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// Full URL for `GET /v1/models`.
     pub fn models_url(&self) -> String {
         format!("{}/models", self.base_url)
