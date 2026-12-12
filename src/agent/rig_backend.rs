@@ -1818,4 +1818,53 @@ mod tests {
         assert!(!preamble.contains("Workspace directory:"));
         assert!(!preamble.contains("write_file, edit_file, and shell_exec"));
     }
+
+    #[test]
+    fn test_cancellation_guard_drop_does_not_remove_newer_turn() {
+        let map: Arc<Mutex<HashMap<u64, (u64, CancellationToken)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let channel_id = 42u64;
+
+        let token1 = CancellationToken::new();
+        let turn1 = NEXT_TURN_ID.fetch_add(1, Ordering::Relaxed);
+        map.lock()
+            .unwrap()
+            .insert(channel_id, (turn1, token1.clone()));
+        let guard1 = CancellationGuard {
+            map: Arc::clone(&map),
+            channel_id,
+            turn_id: turn1,
+        };
+
+        let token2 = CancellationToken::new();
+        let turn2 = NEXT_TURN_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, prev)) = map
+            .lock()
+            .unwrap()
+            .insert(channel_id, (turn2, token2.clone()))
+        {
+            prev.cancel();
+        }
+        let guard2 = CancellationGuard {
+            map: Arc::clone(&map),
+            channel_id,
+            turn_id: turn2,
+        };
+
+        assert!(token1.is_cancelled());
+        assert!(!token2.is_cancelled());
+
+        // Dropping the older turn's guard must NOT remove the newer turn's token.
+        drop(guard1);
+        {
+            let guard = map.lock().unwrap();
+            let (stored_id, stored_token) = guard.get(&channel_id).expect("turn2 must remain");
+            assert_eq!(*stored_id, turn2);
+            assert!(!stored_token.is_cancelled());
+        }
+
+        // Dropping the newer turn's guard cleans up the entry.
+        drop(guard2);
+        assert!(!map.lock().unwrap().contains_key(&channel_id));
+    }
 }

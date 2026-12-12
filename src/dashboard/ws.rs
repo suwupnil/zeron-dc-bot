@@ -1,4 +1,4 @@
-use crate::dashboard::{DashboardEvent, DashboardState};
+use crate::dashboard::DashboardState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
@@ -70,5 +70,13 @@ async fn handle_socket(socket: WebSocket, state: DashboardState) {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_event_send(_e: &DashboardEvent) {}
+#[cfg(test)]
+mod tests {
+    use crate::dashboard::DashboardEvent;
+
+    #[test]
+    fn dashboard_event_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<DashboardEvent>();
+    }
+}

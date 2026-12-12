@@ -382,7 +382,7 @@ impl DiscordControlServer {
         let atts = load_attachments_under_20mb(std::slice::from_ref(&params.file_path)).await?;
         let mut msg_builder = CreateMessage::new().add_files(atts);
         if let Some(cap) = params.caption.as_deref().filter(|s| !s.trim().is_empty()) {
-            let trimmed = if cap.len() > 1950 { &cap[..1950] } else { cap };
+            let trimmed = truncate_utf8_prefix(cap, 1950);
             msg_builder = msg_builder.content(trimmed);
         }
         let msg = ChannelId::new(params.channel_id)
@@ -1932,9 +1932,11 @@ impl DiscordControlServer {
         }
 
         let worker_synced = if self.magpie_url.is_some() && self.update_secret.is_some() {
-            let client = reqwest::Client::new();
+            static PREVIEW_SYNC_CLIENT: std::sync::OnceLock<reqwest::Client> =
+                std::sync::OnceLock::new();
+            let client = PREVIEW_SYNC_CLIENT.get_or_init(reqwest::Client::new);
             match crate::discord::commands::terminal::notify_worker_preview_mode_client(
-                &client,
+                client,
                 self.magpie_url.as_deref(),
                 self.update_secret.as_deref(),
                 params.channel_id,
@@ -2218,6 +2220,17 @@ fn levenshtein_ascii(a: &str, b: &str) -> usize {
     prev[b_bytes.len()]
 }
 
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn parse_reaction_type(raw: &str) -> Result<ReactionType, McpError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2238,5 +2251,19 @@ impl ServerHandler for DiscordControlServer {
             .with_instructions(
                 "Discord Server Control, FTS5 Skills, Modal Input, and Two-Tier Approval Gate MCP Server.",
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_utf8_prefix;
+
+    #[test]
+    fn test_truncate_utf8_prefix_handles_multibyte_boundary() {
+        // 488 * 4 = 1952 bytes; byte 1950 lands inside the 488th emoji.
+        let s = "🦀".repeat(488);
+        let out = truncate_utf8_prefix(&s, 1950);
+        assert_eq!(out.len(), 1948);
+        assert!(out.is_char_boundary(out.len()));
     }
 }

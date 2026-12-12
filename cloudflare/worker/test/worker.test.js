@@ -936,6 +936,9 @@ describe("Cloudflare Worker Activity Switcher Tests", () => {
       const calls = [];
 
       globalThis.fetch = async (url, opts) => {
+        if (String(url).includes("/__activity_mode")) {
+          return new Response("Not Found", { status: 404 });
+        }
         calls.push({ url, headers: opts.headers });
         return new Response("<html>OK</html>", {
           status: 200,
